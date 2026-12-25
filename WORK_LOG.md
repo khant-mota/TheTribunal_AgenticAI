@@ -20,3 +20,13 @@ This log records work evidenced in the project and conversation. It does not imp
 - Added `.gitignore` to exclude `.env`, virtual environments, caches, and SQLite runtime data.
 - Added this work log and `PROJECT_OVERVIEW.md` with component descriptions and known limitations.
 - Git initialization, commit, push, and a public repository link remain pending until a remote is available.
+
+## 2026-12-25 — Tribunal 2.0 experimental integrity pass
+
+- Audited the current FastAPI/SQLite implementation, provider call path, tests, and single-file dashboard before modifying it.
+- Enforced Strategy A as one provider/model assignment for all seven agents. Strategy B now requires all seven agent assignments and rejects duplicate model IDs, including duplicates across providers.
+- Added paired A/B execution with five repetitions by default, randomized strategy order per pair, and shared pair IDs. Both configurations are validated before model calls begin.
+- Expanded per-call records to include exact system/user prompts, temperature, start/end times, duration, status, output, usage, and failures.
+- Added persistent blind review cards, shuffled anonymous scoring payloads, six rubric dimensions, draft/final scoring, locked finalized scores, and mapping reveal only after all cards have a completed score.
+- Updated the simulation and blind review UI and documented current statistical/model-discovery limitations.
+- Verification recorded: `python -m pytest -q` returned 8 passed; app import reported seven agents; local `/api/agents` and `/` returned successfully. No live provider experiment was run during this change.

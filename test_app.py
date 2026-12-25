@@ -1,5 +1,6 @@
-import asyncio
+import pytest
 import main
+from fastapi.testclient import TestClient
 
 def test_exactly_seven_agents():
     assert len(main.AGENTS) == 7
@@ -14,6 +15,32 @@ def test_judge_context_is_independent():
     # The orchestration builds judge calls from the four advocates only.
     assert "context='\\n\\n'.join(a['name']+'\\n'+o['text'] for a,o in zip(AGENTS[:4],advocates))" in open(main.__file__,encoding='utf-8').read()
 
-def test_models_are_seven_and_homogeneous():
-    m=main.default_models('homogeneous')
+def test_homogeneous_allocation_uses_one_model():
+    r=main.RunReq(strategy='homogeneous',common_model={'provider':'openai','model':'model-x'})
+    m=main.validated_models(r)
     assert len(m)==7 and len({(x['provider'],x['model']) for x in m.values()})==1
+
+def test_heterogeneous_requires_all_seven_unique_model_ids():
+    configs={a['id']:{'provider':'openai','model':f'model-{i}'} for i,a in enumerate(main.AGENTS)}
+    assert len(main.validated_models(main.RunReq(strategy='heterogeneous',models=configs)))==7
+    configs['arendt']['model']='model-0'
+    with pytest.raises(main.HTTPException) as err:
+        main.validated_models(main.RunReq(strategy='heterogeneous',models=configs))
+    assert err.value.status_code==422
+
+def test_heterogeneous_rejects_missing_agents():
+    with pytest.raises(main.HTTPException) as err:
+        main.validated_models(main.RunReq(strategy='heterogeneous',models={'jon':{'provider':'openai','model':'x'}}))
+    assert err.value.status_code==422
+
+def test_final_blind_score_requires_all_dimensions():
+    with pytest.raises(main.HTTPException) as err:
+        main.validate_scores({'evidence_grounding':8},True)
+    assert err.value.status_code==422
+    main.validate_scores({'evidence_grounding':8},False)
+    assert main.SCORE_DIMENSIONS == {'evidence_grounding','reasoning_quality','philosophical_alignment','counterargument_handling','fairness','internal_consistency'}
+
+def test_paired_run_requires_unique_models_before_execution():
+    client=TestClient(main.app)
+    response=client.post('/api/run-paired',json={'repetitions':1,'models':{}})
+    assert response.status_code==422
