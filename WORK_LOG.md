@@ -43,3 +43,8 @@ This log records work evidenced in the project and conversation. It does not imp
 - Continued the pass with configured-provider model catalog endpoints and availability checks, paired 95% intervals/t-tests/effect sizes, F01–F09 citation prompts/ledger, provider retry handling, normalized usage, max output token settings, and polled job progress.
 - Added printable report HTML, finalized blind-score CSV export, agent dossier JSON export, blind draft retrieval, and a comparison analysis table.
 - Verification recorded after those additions: 10 tests passed and the dashboard script passed Node syntax parsing. Provider-backed calls remain untested because no experiment was run.
+- Follow-up: added persisted job-state records with restart interruption marking, provider output-token caps, retry/backoff for transient provider errors, a comparison radar chart, and a complete per-agent dossier endpoint.
+- Blind review remains explicitly documented as UI-hidden rather than access-controlled. Server-side PDF generation and the broader comparison chart/report suite remain outstanding.
+- Completed follow-up: added distinct admin/reviewer token scopes, reviewer-only deck URLs, restricted reviewer scoring APIs, and an isolated `review.html` scoring screen. The `.env.example` now includes both optional tokens.
+- Added stored-output hearing replay endpoints/pages and persisted interrupted-job status. Updated documentation with secure-review setup and remaining limitations.
+- Verification recorded: 13 tests passed, both browser scripts passed Node syntax parsing, and homepage/reviewer page returned HTTP 200 with seven agent definitions.

@@ -1,6 +1,7 @@
 import pytest
 import main
 from fastapi.testclient import TestClient
+import json, sqlite3
 
 def test_exactly_seven_agents():
     assert len(main.AGENTS) == 7
@@ -55,3 +56,33 @@ def test_paired_statistics_keeps_repetitions_as_analysis_units():
 def test_evidence_index_has_nine_unique_ids():
     ids=[item[0] for item in main.EVIDENCE]
     assert ids==[f'F{i:02d}' for i in range(1,10)]
+
+def test_job_progress_is_persisted():
+    jid='test-job-persistence'
+    main.JOBS[jid]={'id':jid,'status':'running','phase':'Advocates','completed':4,'total':7,'result':None,'error':None}
+    main.update_job(jid)
+    response=TestClient(main.app).get('/api/jobs/'+jid)
+    assert response.status_code==200
+    assert response.json()['completed']==4
+    main.JOBS.pop(jid,None)
+
+def test_replay_uses_stored_output_without_provider_call():
+    eid='test-replay-storage'
+    result={'id':eid,'strategy':'homogeneous','outputs':[{'agent':'jon','run':1,'provider':'openai','model':'test-model','started_at':'2026-01-01T00:00:00+00:00','ended_at':'2026-01-01T00:00:01+00:00','status':'success','text':'stored result','error':None}]}
+    c=sqlite3.connect(main.DB);c.execute('insert or replace into experiments values(?,?,?,?,?,?)',(eid,'2026-01-01','homogeneous','complete','{}',json.dumps(result)));c.commit();c.close()
+    try:
+        d=TestClient(main.app).get('/api/replay/'+eid).json()
+        assert d['events'][0]['response']=='stored result'
+        assert 'no model calls' in d['source']
+    finally:
+        c=sqlite3.connect(main.DB);c.execute('delete from experiments where id=?',(eid,));c.commit();c.close()
+
+def test_admin_and_reviewer_api_scopes(monkeypatch):
+    monkeypatch.setenv('TRIBUNAL_ADMIN_TOKEN','admin-test-secret')
+    monkeypatch.setenv('TRIBUNAL_REVIEW_TOKEN','review-test-secret')
+    client=TestClient(main.app)
+    assert client.get('/api/experiments').status_code==401
+    assert client.get('/api/experiments',headers={'x-tribunal-admin-token':'admin-test-secret'}).status_code==200
+    assert client.get('/api/review-decks/unknown').status_code==401
+    reviewer=client.get('/api/review-decks/unknown',headers={'x-tribunal-review-token':'review-test-secret'})
+    assert reviewer.status_code==404

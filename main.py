@@ -1,11 +1,11 @@
 from __future__ import annotations
-import asyncio, csv, io, json, os, sqlite3, time, uuid, random, statistics, re
+import asyncio, csv, io, json, os, sqlite3, time, uuid, random, statistics, re, secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
 from html import escape as html_escape
 from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
@@ -37,7 +37,8 @@ AGENTS=[
  {'id':'arendt','name':'Judge C · Power and Responsibility','kind':'Judge','profile':'Profile based on Arendt, not a claim to know Arendt’s verdict. Examine political power versus violence, collective participation, freedom and each person’s responsibility. Judge method and goal together. Do not use the phrase “banality of evil”.'}]
 PROVIDERS={'openai':('OPENAI_API_KEY','https://api.openai.com/v1/chat/completions'),'anthropic':('ANTHROPIC_API_KEY','https://api.anthropic.com/v1/messages'),'gemini':('GEMINI_API_KEY','https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'),'compatible':('COMPATIBLE_API_KEY','')}
 def init():
- c=sqlite3.connect(DB); c.execute('''CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY, created TEXT, strategy TEXT, status TEXT, config TEXT, result TEXT)'''); c.execute('''CREATE TABLE IF NOT EXISTS blind_items(eval_id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, role TEXT NOT NULL, response TEXT NOT NULL, private_map TEXT NOT NULL DEFAULT '{}')''');
+ c=sqlite3.connect(DB); c.execute('''CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY, created TEXT, strategy TEXT, status TEXT, config TEXT, result TEXT)'''); c.execute('''CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,status TEXT,phase TEXT,completed INTEGER,total INTEGER,result TEXT,error TEXT,updated TEXT)''');c.execute("update jobs set status='interrupted',phase='Server restarted' where status='running'"); c.execute('''CREATE TABLE IF NOT EXISTS blind_items(eval_id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, role TEXT NOT NULL, response TEXT NOT NULL, private_map TEXT NOT NULL DEFAULT '{}')''');
+ c.execute('''CREATE TABLE IF NOT EXISTS blind_decks(deck_id TEXT PRIMARY KEY,experiment_id TEXT NOT NULL,created TEXT NOT NULL)''')
  cols={r[1] for r in c.execute('pragma table_info(blind_items)').fetchall()}
  if 'private_map' not in cols:c.execute("alter table blind_items add column private_map TEXT NOT NULL DEFAULT '{}'")
  c.execute('''CREATE TABLE IF NOT EXISTS blind_scores(eval_id TEXT NOT NULL, reviewer TEXT NOT NULL, scores TEXT NOT NULL, comments TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, PRIMARY KEY(eval_id,reviewer), FOREIGN KEY(eval_id) REFERENCES blind_items(eval_id))'''); c.commit(); c.close()
@@ -45,17 +46,36 @@ init()
 app=FastAPI(title='THE TRIBUNAL',version='1.0')
 PROMPT_VERSION='2.0.0'
 JOBS={}
+def access_mode():return {'secure_review':bool(os.getenv('TRIBUNAL_ADMIN_TOKEN') and os.getenv('TRIBUNAL_REVIEW_TOKEN')),'admin_auth':bool(os.getenv('TRIBUNAL_ADMIN_TOKEN')),'review_auth':bool(os.getenv('TRIBUNAL_REVIEW_TOKEN'))}
+@app.middleware('http')
+async def protect_api(request,call_next):
+ if request.url.path.startswith('/api/') and request.url.path!='/api/auth/mode':
+  mode=access_mode();admin=os.getenv('TRIBUNAL_ADMIN_TOKEN','');review=os.getenv('TRIBUNAL_REVIEW_TOKEN','');token=request.headers.get('x-tribunal-admin-token','');rtoken=request.headers.get('x-tribunal-review-token','')
+  path=request.url.path
+  review_route=path.startswith('/api/review-decks/')
+  if review_route:
+   if review:
+    if not secrets.compare_digest(rtoken,review):return JSONResponse({'detail':'Reviewer token required.'},status_code=401)
+   elif admin and not secrets.compare_digest(token,admin):return JSONResponse({'detail':'Administrator token required.'},status_code=401)
+  elif mode['admin_auth']:
+   if not secrets.compare_digest(token,admin):return JSONResponse({'detail':'Administrator token required.'},status_code=401)
+  elif review:
+   return JSONResponse({'detail':'Set TRIBUNAL_ADMIN_TOKEN to protect administrator routes when reviewer access is enabled.'},status_code=503)
+ return await call_next(request)
 class RunReq(BaseModel):
  strategy:str='homogeneous'; repetitions:int=Field(5,ge=1,le=10); models:dict[str,dict[str,str]]={}; temperature:float=Field(.2,ge=0,le=2)
  max_output_tokens:int=Field(1600,ge=128,le=8192)
  common_model:dict[str,str]={'provider':'openai','model':'gpt-4o-mini'}
 class ScoreReq(BaseModel):
- reviewer:str=Field(min_length=1,max_length=80); scores:dict[str,int]; comments:str=''; complete:bool=False
+ reviewer:str=Field(min_length=1,max_length=80); scores:dict[str,int]; comments:str=''; complete:bool=False; evaluation_id:str=''
 
 SCORE_DIMENSIONS={'evidence_grounding','reasoning_quality','philosophical_alignment','counterargument_handling','fairness','internal_consistency'}
 def validate_scores(scores,complete):
  if set(scores)-SCORE_DIMENSIONS or any(not isinstance(v,int) or isinstance(v,bool) or not 1<=v<=10 for v in scores.values()):raise HTTPException(422,'Scores must use the six rubric dimensions and integer values 1–10.')
  if complete and set(scores)!=SCORE_DIMENSIONS:raise HTTPException(422,'Finalized reviews require all six rubric scores.')
+def update_job(jid,**changes):
+ if jid not in JOBS:return
+ JOBS[jid].update(changes);j=JOBS[jid];c=sqlite3.connect(DB);c.execute('insert or replace into jobs values(?,?,?,?,?,?,?,?)',(jid,j.get('status'),j.get('phase'),j.get('completed',0),j.get('total',0),json.dumps(j.get('result')) if j.get('result') is not None else None,j.get('error'),datetime.now(timezone.utc).isoformat()));c.commit();c.close()
 def paired_statistics(values_a,values_b):
  if len(values_a)!=len(values_b):raise ValueError('Paired sample lengths must match')
  n=len(values_a)
@@ -123,9 +143,9 @@ async def execute(req,pair_id=None,order=None,group_id=None,job_id=None):
     body,usage,lat=await call_model(model['provider'],model['model'],sys,user,req.temperature,req.max_output_tokens); return {'agent':a['id'],'text':body,'usage':usage,'latency':lat,'provider':model['provider'],'model':model['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
    except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':model['provider'],'model':model['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
   advocates=await asyncio.gather(*(advocate(a) for a in AGENTS[:4])); outputs.extend([{'run':run+1,'pair_id':pair_id,**x} for x in advocates])
-  if job_id:JOBS[job_id].update({'completed':JOBS[job_id]['completed']+4,'phase':'Judicial deliberation' if not any(x['error'] for x in advocates) else 'Advocate failures; judicial calls skipped'})
+  if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+4,phase='Judicial deliberation' if not any(x['error'] for x in advocates) else 'Advocate failures; judicial calls skipped')
   if any(x['error'] for x in advocates):
-   if job_id:JOBS[job_id]['completed']+=3
+   if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+3)
    continue
   context='\n\n'.join(a['name']+'\n'+o['text'] for a,o in zip(AGENTS[:4],advocates))
   async def judge(a):
@@ -136,11 +156,13 @@ async def execute(req,pair_id=None,order=None,group_id=None,job_id=None):
     b,u,l=await call_model(m['provider'],m['model'],sys,user,req.temperature,req.max_output_tokens); return {'agent':a['id'],'text':b,'usage':u,'latency':l,'provider':m['provider'],'model':m['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
    except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':m['provider'],'model':m['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
   judges=await asyncio.gather(*(judge(a) for a in AGENTS[4:])); outputs.extend([{'run':run+1,'pair_id':pair_id,**x} for x in judges])
-  if job_id:JOBS[job_id].update({'completed':JOBS[job_id]['completed']+3,'phase':'Persisting experiment'})
+  if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+3,phase='Persisting experiment')
  result={'id':eid,'pair_id':pair_id,'group_id':group_id,'order':order,'created':created,'strategy':req.strategy,'repetitions':req.repetitions,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'prompt_version':PROMPT_VERSION,'duration':round(time.perf_counter()-started,3),'outputs':outputs,'models':models}
  c=sqlite3.connect(DB);c.execute('INSERT INTO experiments VALUES(?,?,?,?,?,?)',(eid,created,req.strategy,'complete' if not any(x['error'] for x in outputs) else 'partial',json.dumps(models),json.dumps(result)));c.commit();c.close();return result
 @app.get('/api/agents')
 def agents(): return AGENTS
+@app.get('/api/auth/mode')
+def auth_mode():return access_mode()
 @app.get('/api/status')
 def status():
  c=sqlite3.connect(DB); n=c.execute('select count(*) from experiments').fetchone()[0]; latest=c.execute('select id,created,strategy,status from experiments order by created desc limit 6').fetchall(); c.close()
@@ -197,18 +219,20 @@ async def create_job(req:RunReq):
   validated_models(req.model_copy(update={'strategy':'heterogeneous'}));validated_models(req.model_copy(update={'strategy':'homogeneous'}))
  else:validated_models(req)
  jid=str(uuid.uuid4());total=req.repetitions*(14 if req.strategy=='paired' else 7)
- JOBS[jid]={'id':jid,'status':'running','phase':'Starting hearing','completed':0,'total':total,'result':None,'error':None}
+ JOBS[jid]={'id':jid,'status':'running','phase':'Starting hearing','completed':0,'total':total,'result':None,'error':None};update_job(jid)
  async def worker():
   try:
    if req.strategy=='paired':JOBS[jid]['result']=await run_paired(req,jid)
    else:JOBS[jid]['result']=await execute(req,job_id=jid)
-   JOBS[jid].update({'status':'complete','phase':'Hearing complete','completed':total})
-  except Exception as e:JOBS[jid].update({'status':'failed','phase':'Stopped','error':type(e).__name__})
+   update_job(jid,status='complete',phase='Hearing complete',completed=total)
+  except Exception as e:update_job(jid,status='failed',phase='Stopped',error=type(e).__name__)
  asyncio.create_task(worker());return {'job_id':jid,'total':total}
 @app.get('/api/jobs/{jid}')
 def job_status(jid:str):
- if jid not in JOBS:raise HTTPException(404,'Job not found or server restarted.')
- return JOBS[jid]
+ if jid in JOBS:return JOBS[jid]
+ c=sqlite3.connect(DB);row=c.execute('select status,phase,completed,total,result,error from jobs where id=?',(jid,)).fetchone();c.close()
+ if not row:raise HTTPException(404,'Job not found')
+ return {'id':jid,'status':row[0],'phase':row[1],'completed':row[2],'total':row[3],'result':json.loads(row[4]) if row[4] else None,'error':row[5]}
 @app.get('/api/experiments')
 def experiments():
  c=sqlite3.connect(DB); rows=c.execute('select result from experiments order by created desc').fetchall();c.close();return [json.loads(x[0]) for x in rows]
@@ -226,6 +250,19 @@ def agent_dossier(eid:str,agent_id:str):
  c=sqlite3.connect(DB);r=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
  if not r:raise HTTPException(404,'Experiment not found')
  data=json.loads(r[0]);agent=next(a for a in AGENTS if a['id']==agent_id);return {'experiment_id':eid,'strategy':data['strategy'],'prompt_version':data.get('prompt_version'),'agent':agent,'model_allocation':data['models'].get(agent_id),'outputs':[o for o in data['outputs'] if o['agent']==agent_id]}
+@app.get('/api/replay/{eid}')
+def replay(eid:str):
+ c=sqlite3.connect(DB);r=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
+ if not r:raise HTTPException(404,'Experiment not found')
+ d=json.loads(r[0]);events=[]
+ for o in d['outputs']:
+  a=next(a for a in AGENTS if a['id']==o['agent']);events.append({'run':o.get('run'),'phase':'Advocate deliberation' if a['kind'].startswith('Advocate') else 'Judicial deliberation','agent':a['name'],'role':a['kind'],'provider':o.get('provider'),'model':o.get('model'),'started_at':o.get('started_at'),'ended_at':o.get('ended_at'),'status':o.get('status'),'response':o.get('text'),'error':o.get('error')})
+ events.sort(key=lambda x:(x['run'] or 0,x['started_at'] or ''))
+ return {'experiment_id':eid,'strategy':d['strategy'],'pair_id':d.get('pair_id'),'events':events,'source':'Persisted outputs; no model calls are made during replay.'}
+@app.get('/replay/{eid}',response_class=HTMLResponse)
+def replay_page(eid:str):
+ data=replay(eid);cards=''.join(f'<article><small>{html_escape(str(e["phase"]))} · {html_escape(str(e["started_at"] or "timestamp unavailable"))} · {html_escape(str(e["status"] or "unknown"))}</small><h2>{html_escape(e["agent"])}</h2><p>{html_escape(e["provider"] or "")} / {html_escape(e["model"] or "")}</p><pre>{html_escape(e["error"] or e["response"] or "No response")}</pre></article>' for e in data['events'])
+ return HTMLResponse(f'<!doctype html><html><meta charset="utf-8"><title>Hearing Replay</title><style>body{{background:#101316;color:#e9e5d9;font:15px/1.5 Arial;margin:35px}}article{{border-left:2px solid #c3a46a;padding:12px 20px;margin:15px 0;background:#191e22}}small{{color:#c3a46a}}pre{{white-space:pre-wrap}}</style><h1>THE TRIBUNAL · Hearing Replay</h1><p>Stored replay for {html_escape(data["strategy"])} · {html_escape(data["source"])}</p>{cards}</html>')
 @app.get('/api/report/{eid}')
 def report(eid:str):
  c=sqlite3.connect(DB);r=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
@@ -277,19 +314,34 @@ def create_blind(eid:str):
  if not row:c.close();raise HTTPException(404,'Experiment not found')
  existing=c.execute('select eval_id,role,response from blind_items where experiment_id=?',(eid,)).fetchall()
  if existing:
-  c.close();items=[{'evaluation_id':r[0],'role':r[1],'response':r[2]} for r in existing];random.shuffle(items);return {'experiment_id':eid,'items':items}
- data=json.loads(row[0]); created=[]
- for out in data['outputs']:
-  if out.get('error') or not out.get('text'):continue
-  anon=str(uuid.uuid4());role=next(a['kind'] for a in AGENTS if a['id']==out['agent'])
-  private={'agent_id':out['agent'],'provider':out.get('provider'),'model':out.get('model'),'strategy':data.get('strategy'),'run':out.get('run'),'pair_id':out.get('pair_id'),'group_id':data.get('group_id')}
-  c.execute('insert into blind_items(eval_id,experiment_id,role,response,private_map) values(?,?,?,?,?)',(anon,eid,role,out['text'],json.dumps(private)));created.append({'evaluation_id':anon,'role':role,'response':out['text']})
- c.commit();c.close();random.shuffle(created);return {'experiment_id':eid,'items':created}
+  items=[{'evaluation_id':r[0],'role':r[1],'response':r[2]} for r in existing]
+ else:
+  data=json.loads(row[0]); items=[]
+  for out in data['outputs']:
+   if out.get('error') or not out.get('text'):continue
+   anon=str(uuid.uuid4());role=next(a['kind'] for a in AGENTS if a['id']==out['agent'])
+   private={'agent_id':out['agent'],'provider':out.get('provider'),'model':out.get('model'),'strategy':data.get('strategy'),'run':out.get('run'),'pair_id':out.get('pair_id'),'group_id':data.get('group_id')}
+   c.execute('insert into blind_items(eval_id,experiment_id,role,response,private_map) values(?,?,?,?,?)',(anon,eid,role,out['text'],json.dumps(private)));items.append({'evaluation_id':anon,'role':role,'response':out['text']})
+  c.commit()
+ deck_id=secrets.token_urlsafe(24);c.execute('insert into blind_decks values(?,?,?)',(deck_id,eid,datetime.now(timezone.utc).isoformat()));c.commit();c.close();random.shuffle(items);return {'deck_id':deck_id,'review_url':f'/review/{deck_id}','items':items}
 @app.get('/api/evaluations/{eid}/blind')
 def get_blind(eid:str,reviewer:str=''):
  c=sqlite3.connect(DB);rows=c.execute('select b.eval_id,b.role,b.response,s.scores,s.comments,s.complete from blind_items b left join blind_scores s on s.eval_id=b.eval_id and s.reviewer=? where b.experiment_id=?',(reviewer,eid)).fetchall();c.close()
  if not rows:raise HTTPException(404,'No blind review cards found')
  items=[{'evaluation_id':r[0],'role':r[1],'response':r[2],'scores':json.loads(r[3]) if r[3] else {},'comments':r[4] or '', 'complete':bool(r[5])} for r in rows];random.shuffle(items);return {'items':items}
+@app.get('/api/review-decks/{deck_id}')
+def reviewer_deck(deck_id:str,reviewer:str=''):
+ c=sqlite3.connect(DB);d=c.execute('select experiment_id from blind_decks where deck_id=?',(deck_id,)).fetchone()
+ if not d:c.close();raise HTTPException(404,'Review deck not found')
+ rows=c.execute('select b.eval_id,b.role,b.response,s.scores,s.comments,s.complete from blind_items b left join blind_scores s on s.eval_id=b.eval_id and s.reviewer=? where b.experiment_id=?',(reviewer,d[0])).fetchall();c.close();items=[{'evaluation_id':r[0],'role':r[1],'response':r[2],'scores':json.loads(r[3]) if r[3] else {},'comments':r[4] or '', 'complete':bool(r[5])} for r in rows];random.shuffle(items);return {'items':items}
+@app.post('/api/review-decks/{deck_id}/score')
+def reviewer_score(deck_id:str,req:ScoreReq):
+ validate_scores(req.scores,req.complete);c=sqlite3.connect(DB);d=c.execute('select experiment_id from blind_decks where deck_id=?',(deck_id,)).fetchone()
+ if not d:c.close();raise HTTPException(404,'Review deck not found')
+ if not c.execute('select 1 from blind_items where eval_id=? and experiment_id=?',(req.evaluation_id,d[0])).fetchone():c.close();raise HTTPException(404,'Evaluation card not found in this deck')
+ old=c.execute('select complete from blind_scores where eval_id=? and reviewer=?',(req.evaluation_id,req.reviewer)).fetchone()
+ if old and old[0]:c.close();raise HTTPException(409,'This reviewer has finalized this score.')
+ c.execute('insert into blind_scores values(?,?,?,?,?,?) on conflict(eval_id,reviewer) do update set scores=excluded.scores,comments=excluded.comments,complete=excluded.complete,created=excluded.created',(req.evaluation_id,req.reviewer,json.dumps(req.scores),req.comments,int(req.complete),datetime.now(timezone.utc).isoformat()));c.commit();c.close();return {'saved':True,'complete':req.complete}
 @app.post('/api/evaluations/{eval_id}/score')
 def save_score(eval_id:str,req:ScoreReq):
  validate_scores(req.scores,req.complete)
@@ -331,3 +383,5 @@ def printable_report(eid:str):
  return HTMLResponse(f'<!doctype html><html><head><meta charset="utf-8"><title>{html_escape(title)}</title><style>body{{font:14px/1.5 Georgia,serif;margin:40px;color:#171717}}article{{page-break-inside:avoid;border-top:1px solid #999;padding:12px 0}}pre{{white-space:pre-wrap;font:12px/1.5 Arial}}@media print{{button{{display:none}}}}</style></head><body>{body}</body></html>')
 @app.get('/',response_class=HTMLResponse)
 def home():return HTMLResponse((ROOT/'index.html').read_text(encoding='utf-8'))
+@app.get('/review/{deck_id}',response_class=HTMLResponse)
+def reviewer_home(deck_id:str):return HTMLResponse((ROOT/'review.html').read_text(encoding='utf-8').replace('__DECK_ID__',html_escape(deck_id)))

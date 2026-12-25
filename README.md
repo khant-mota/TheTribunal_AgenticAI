@@ -35,6 +35,10 @@ Prompts now include fact IDs F01–F09. `/api/evidence/{id}` lists the markers u
 
 Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COMPATIBLE_API_KEY`, and for compatible APIs `COMPATIBLE_BASE_URL`. Use model IDs supported by your accounts. Never put keys into source or commit `.env`.
 
+For reviewer isolation, configure distinct non-empty `TRIBUNAL_ADMIN_TOKEN` and `TRIBUNAL_REVIEW_TOKEN` values in the server `.env`. The main app prompts for the admin token; reviewers receive only a `/review/{deck_id}` URL and enter the reviewer token. Reviewer-scoped routes expose anonymous cards and scores, while experiment/model/export/mapping APIs require the admin token. If tokens are unset, the local app is unauthenticated for development and must not be presented as securely blinded to untrusted reviewers.
+
+Create long random values and share the reviewer token separately from the deck URL. The reviewer page is `review.html`, served at `/review/{deck_id}`; it does not load experiment history or model assignments.
+
 Example heterogeneous allocation shape (replace with seven actual distinct model IDs):
 
 ```json
@@ -51,15 +55,18 @@ The analysis endpoint aggregates multiple reviewers within each output, then age
 
 - `GET /api/agents`, `/api/status`, `/api/experiments`
 - `POST /api/run` (single strategy); `POST /api/run-paired` (paired A/B)
+- `POST /api/jobs` and `GET /api/jobs/{job_id}` for polled live progress; interrupted jobs remain recorded after restart
 - `GET /api/providers/{provider}/models`; `GET /api/providers/{provider}/validate/{model}`
 - `GET /api/evidence/{experiment_id}`
 - `GET /api/analysis/{experiment_id}` (requires paired, finalized blind evaluations)
 - `GET /api/export/{experiment_id}.json` and `.csv`
 - `GET /api/dossier/{experiment_id}/{agent_id}.json` for a complete agent dossier
+- `GET /api/replay/{experiment_id}` and `/replay/{experiment_id}` for stored replay; replay never regenerates outputs
 - `GET /api/report/{experiment_id}` and `.html` (printable browser PDF)
 - `POST /api/evaluations/{experiment_id}/blind`
 - `GET /api/evaluations/{experiment_id}/blind?reviewer=...`
 - `POST /api/evaluations/{evaluation_id}/score`
+- `GET /api/review-decks/{deck_id}` and `POST /api/review-decks/{deck_id}/score` for reviewer-scoped access
 - `GET /api/evaluations/{experiment_id}/mapping` and `/export.csv` after finalization
 
 Run tests with `python -m pytest -q`. Live experiments need configured provider credentials.
