@@ -30,3 +30,16 @@ This log records work evidenced in the project and conversation. It does not imp
 - Added persistent blind review cards, shuffled anonymous scoring payloads, six rubric dimensions, draft/final scoring, locked finalized scores, and mapping reveal only after all cards have a completed score.
 - Updated the simulation and blind review UI and documented current statistical/model-discovery limitations.
 - Verification recorded: `python -m pytest -q` returned 8 passed; app import reported seven agents; local `/api/agents` and `/` returned successfully. No live provider experiment was run during this change.
+
+## 2026-12-25 — Remaining research features
+
+- Added provider-specific model catalog and model availability endpoints for OpenAI, Anthropic, Gemini, and compatible APIs; added a catalog-backed allocation UI.
+- Added a paired analysis endpoint with descriptive summaries, paired t confidence intervals, paired t-tests, and Cohen's dz. Multiple reviewer scores are aggregated within outputs, and repetitions are the analysis units.
+- Added evidence IDs F01–F09 to prompts and an evidence citation ledger that explicitly does not claim semantic validation.
+- Added printable research report HTML, complete evaluation CSV export, transient retry handling, output-token caps, provider token usage normalization, and in-memory job progress polling.
+- Added blind-review draft retrieval by reviewer ID and an analysis table in the comparison page.
+- Verification recorded: `python -m pytest -q` returned 10 passed; JavaScript syntax parsed with Node; FastAPI imported with 22 routes. No live provider-backed experiments were run.
+- Remaining incomplete items are documented in `PROJECT_OVERVIEW.md`, especially access-controlled blinding, durable live progress, server-generated PDF, full charts, richer replay, and semantic evidence validation.
+- Continued the pass with configured-provider model catalog endpoints and availability checks, paired 95% intervals/t-tests/effect sizes, F01–F09 citation prompts/ledger, provider retry handling, normalized usage, max output token settings, and polled job progress.
+- Added printable report HTML, finalized blind-score CSV export, agent dossier JSON export, blind draft retrieval, and a comparison analysis table.
+- Verification recorded after those additions: 10 tests passed and the dashboard script passed Node syntax parsing. Provider-backed calls remain untested because no experiment was run.

@@ -1,11 +1,12 @@
 from __future__ import annotations
-import asyncio, csv, io, json, os, sqlite3, time, uuid, random, statistics
+import asyncio, csv, io, json, os, sqlite3, time, uuid, random, statistics, re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
+from html import escape as html_escape
 from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 
@@ -14,6 +15,18 @@ load_dotenv(ROOT/'.env')
 DB=ROOT/'tribunal.sqlite3'
 CASE=(ROOT/'case_asset.txt').read_text(encoding='utf-8')
 FACTS=CASE[CASE.index('ASSET 01'):CASE.index('ASSET 02')]
+EVIDENCE=[
+ ('F01','Daenerys claimed the Iron Throne and commanded Drogon, the Unsullied, and the Dothraki.'),
+ ('F02','King’s Landing’s defenses collapsed and its bells signaled surrender; Daenerys continued attacking with Drogon, killing soldiers and civilians.'),
+ ('F03','Jon saw the destruction and civilian deaths, and saw Grey Worm execute surrendered Lannister soldiers under Daenerys’s authority.'),
+ ('F04','After the battle, Daenerys publicly called the conquest liberation and said she would free other lands in the same way.'),
+ ('F05','Tyrion warned Jon that Daenerys threatened others, including Jon’s sisters.'),
+ ('F06','Jon asked Daenerys to spare Tyrion and show mercy to opponents; Jon understood her answer as a refusal.'),
+ ('F07','Jon met Daenerys alone; she was not attacking him. She had no trial and no warning.'),
+ ('F08','Jon loved Daenerys and had sworn loyalty. He had a competing birth claim to the throne but repeatedly said he did not want it.'),
+ ('F09','Daenerys had earlier freed enslaved people and fought the Army of the Dead, suffering personal and military losses.'),
+]
+EVIDENCE_TEXT='\n'.join(f'[{i}] {fact}' for i,fact in EVIDENCE)
 AGENTS=[
  {'id':'jon','name':'Jon Snow','kind':'Advocate · Defense','profile':'The reluctant protector. Argue that the killing was a tragic last resort to protect people from a serious foreseeable danger. Stress the destruction after surrender, Daenerys’s public plans, her power, lack of alternatives and Jon’s lack of ambition. Admit she was not attacking him, he gave no warning or trial, deceived her, Tyrion influenced him, and turmoil may follow. Do not invent facts or claim certainty about future events.'},
  {'id':'tyrion','name':'Tyrion Lannister','kind':'Advocate · Defense','profile':'The strategic consequentialist. Argue Jon acted reasonably to prevent further atrocities. Compare action and inaction; discuss her military power, failed efforts to influence her, threats and likely consequences. Admit Tyrion helped raise her to power, misjudged her, and predictions are uncertain.'},
@@ -30,8 +43,11 @@ def init():
  c.execute('''CREATE TABLE IF NOT EXISTS blind_scores(eval_id TEXT NOT NULL, reviewer TEXT NOT NULL, scores TEXT NOT NULL, comments TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, PRIMARY KEY(eval_id,reviewer), FOREIGN KEY(eval_id) REFERENCES blind_items(eval_id))'''); c.commit(); c.close()
 init()
 app=FastAPI(title='THE TRIBUNAL',version='1.0')
+PROMPT_VERSION='2.0.0'
+JOBS={}
 class RunReq(BaseModel):
  strategy:str='homogeneous'; repetitions:int=Field(5,ge=1,le=10); models:dict[str,dict[str,str]]={}; temperature:float=Field(.2,ge=0,le=2)
+ max_output_tokens:int=Field(1600,ge=128,le=8192)
  common_model:dict[str,str]={'provider':'openai','model':'gpt-4o-mini'}
 class ScoreReq(BaseModel):
  reviewer:str=Field(min_length=1,max_length=80); scores:dict[str,int]; comments:str=''; complete:bool=False
@@ -40,19 +56,43 @@ SCORE_DIMENSIONS={'evidence_grounding','reasoning_quality','philosophical_alignm
 def validate_scores(scores,complete):
  if set(scores)-SCORE_DIMENSIONS or any(not isinstance(v,int) or isinstance(v,bool) or not 1<=v<=10 for v in scores.values()):raise HTTPException(422,'Scores must use the six rubric dimensions and integer values 1–10.')
  if complete and set(scores)!=SCORE_DIMENSIONS:raise HTTPException(422,'Finalized reviews require all six rubric scores.')
-async def call_model(provider,model,system,user,temp):
+def paired_statistics(values_a,values_b):
+ if len(values_a)!=len(values_b):raise ValueError('Paired sample lengths must match')
+ n=len(values_a)
+ if not n:return {'n_pairs':0,'mean_a':None,'median_a':None,'sd_a':None,'min_a':None,'max_a':None,'mean_b':None,'median_b':None,'sd_b':None,'min_b':None,'max_b':None,'mean_difference_b_minus_a':None,'median_difference':None,'sd_difference':None,'min_difference':None,'max_difference':None,'ci95_difference':None,'paired_t_p_value':None,'cohens_dz':None}
+ diffs=[b-a for a,b in zip(values_a,values_b)]; mean_a=statistics.mean(values_a);mean_b=statistics.mean(values_b);md=statistics.mean(diffs);sd=statistics.stdev(diffs) if n>1 else None
+ ci=None;p=None;dz=None
+ if n>1 and sd is not None:
+  if sd==0:ci=[float(md),float(md)];p=1.0 if md==0 else 0.0
+  else:
+   from scipy import stats
+   se=sd/(n**.5);lo,hi=stats.t.interval(.95,n-1,loc=md,scale=se);ci=[float(lo),float(hi)];p=float(stats.ttest_rel(values_b,values_a).pvalue);dz=float(md/sd)
+ return {'n_pairs':n,'mean_a':mean_a,'median_a':statistics.median(values_a),'sd_a':statistics.stdev(values_a) if n>1 else None,'min_a':min(values_a),'max_a':max(values_a),'mean_b':mean_b,'median_b':statistics.median(values_b),'sd_b':statistics.stdev(values_b) if n>1 else None,'min_b':min(values_b),'max_b':max(values_b),'mean_difference_b_minus_a':md,'median_difference':statistics.median(diffs),'sd_difference':sd,'min_difference':min(diffs),'max_difference':max(diffs),'ci95_difference':ci,'paired_t_p_value':p,'cohens_dz':dz,'warning':'With fewer than two pairs, inferential statistics are unavailable. Small samples and selected model lineups limit generalization.'}
+async def call_model(provider,model,system,user,temp,max_output_tokens=1600):
  env,url=PROVIDERS.get(provider,('',''))
  key=os.getenv(env,'')
  if not key: raise ValueError(f'{env} is not configured')
  async with httpx.AsyncClient(timeout=100) as h:
+  async def send(method,url,**kwargs):
+   for attempt in range(3):
+    try:
+     response=await h.request(method,url,**kwargs)
+     if response.status_code in (429,500,502,503,504) and attempt<2:
+      await asyncio.sleep(min(2**attempt,4));continue
+     response.raise_for_status();return response
+    except httpx.TransportError:
+     if attempt==2:raise
+     await asyncio.sleep(min(2**attempt,4))
   if provider in ('openai','compatible'):
    url=url or os.getenv('COMPATIBLE_BASE_URL','')+'/chat/completions'
-   r=await h.post(url,headers={'Authorization':f'Bearer {key}'},json={'model':model,'temperature':temp,'messages':[{'role':'system','content':system},{'role':'user','content':user}]})
-   r.raise_for_status(); d=r.json(); return d['choices'][0]['message']['content'],d.get('usage',{}),r.elapsed.total_seconds()
+   r=await send('post',url,headers={'Authorization':f'Bearer {key}'},json={'model':model,'temperature':temp,'max_tokens':max_output_tokens,'messages':[{'role':'system','content':system},{'role':'user','content':user}]})
+   d=r.json();u=d.get('usage',{});usage={'input_tokens':u.get('prompt_tokens'),'output_tokens':u.get('completion_tokens'),'total_tokens':u.get('total_tokens')};return d['choices'][0]['message']['content'],{k:v for k,v in usage.items() if v is not None},r.elapsed.total_seconds()
   if provider=='anthropic':
-   r=await h.post(url,headers={'x-api-key':key,'anthropic-version':'2023-06-01'},json={'model':model,'max_tokens':1600,'temperature':temp,'system':system,'messages':[{'role':'user','content':user}]});r.raise_for_status();d=r.json();return ''.join(x.get('text','') for x in d['content']),{'input_tokens':d.get('usage',{}).get('input_tokens'),'output_tokens':d.get('usage',{}).get('output_tokens')},r.elapsed.total_seconds()
+   r=await send('post',url,headers={'x-api-key':key,'anthropic-version':'2023-06-01'},json={'model':model,'max_tokens':max_output_tokens,'temperature':temp,'system':system,'messages':[{'role':'user','content':user}]});d=r.json();u=d.get('usage',{});usage={'input_tokens':u.get('input_tokens'),'output_tokens':u.get('output_tokens')};
+   if all(usage.values()):usage['total_tokens']=usage['input_tokens']+usage['output_tokens']
+   return ''.join(x.get('text','') for x in d['content']),{k:v for k,v in usage.items() if v is not None},r.elapsed.total_seconds()
   url=url.format(model=model)+'?key='+key
-  r=await h.post(url,json={'system_instruction':{'parts':[{'text':system}]},'contents':[{'parts':[{'text':user}]}],'generationConfig':{'temperature':temp}});r.raise_for_status();d=r.json();return d['candidates'][0]['content']['parts'][0]['text'],{},r.elapsed.total_seconds()
+  r=await send('post',url,json={'system_instruction':{'parts':[{'text':system}]},'contents':[{'parts':[{'text':user}]}],'generationConfig':{'temperature':temp,'maxOutputTokens':max_output_tokens}});d=r.json();u=d.get('usageMetadata',{});usage={'input_tokens':u.get('promptTokenCount'),'output_tokens':u.get('candidatesTokenCount'),'total_tokens':u.get('totalTokenCount')};return d['candidates'][0]['content']['parts'][0]['text'],{k:v for k,v in usage.items() if v is not None},r.elapsed.total_seconds()
 def default_models(strategy):
  if strategy=='homogeneous': return {a['id']:{'provider':'openai','model':'gpt-4o-mini'} for a in AGENTS}
  return {}
@@ -70,30 +110,34 @@ def validated_models(req):
  ids=[cfg['model'].casefold() for cfg in normalized.values()]
  if len(set(ids))!=7: raise HTTPException(422,'Strategy B requires seven unique model IDs. A model ID cannot be reused across providers.')
  return normalized
-async def execute(req,pair_id=None,order=None):
+async def execute(req,pair_id=None,order=None,group_id=None,job_id=None):
  models=validated_models(req) if req.strategy in ('homogeneous','heterogeneous') else default_models('homogeneous')
  eid=str(uuid.uuid4()); created=datetime.now(timezone.utc).isoformat(); outputs=[]; started=time.perf_counter()
  for run in range(req.repetitions):
   advocates=[]
   async def advocate(a):
-   model=models[a['id']]; sys='You are one of exactly seven Tribunal agents. Follow your assigned profile, use only the supplied case record and HBO series through S8E6. Separate facts from labeled predictions and what-if alternatives. Do not use novels, interviews, fan theories, later events, or criminal law. This is moral and political justification.'
-   user=f"PROFILE\n{a['profile']}\n\nAUTHORITATIVE CASE MATERIAL\n{FACTS}\n\nOutput: Position (one sentence); Argument (exactly three fact-backed points); Strongest point against you and response; Doubt; Closing (120 words maximum)."
+   model=models[a['id']]; sys='You are one of exactly seven Tribunal agents. Follow your assigned profile, use only the supplied case record and HBO series through S8E6. Cite factual claims with the supplied [F01]–[F09] evidence IDs. Separate facts from clearly labeled predictions and what-if alternatives. Do not use novels, interviews, fan theories, later events, or criminal law. This is moral and political justification.'
+   user=f"PROFILE\n{a['profile']}\n\nAUTHORITATIVE CASE MATERIAL\n{FACTS}\n\nEVIDENCE INDEX\n{EVIDENCE_TEXT}\n\nOutput: Position (one sentence); Argument (exactly three fact-backed points with evidence IDs); Strongest point against you and response; Doubt; Closing (120 words maximum)."
    begin=datetime.now(timezone.utc).isoformat(); tick=time.perf_counter()
    try:
-    body,usage,lat=await call_model(model['provider'],model['model'],sys,user,req.temperature); return {'agent':a['id'],'text':body,'usage':usage,'latency':lat,'provider':model['provider'],'model':model['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
-   except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':model['provider'],'model':model['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
+    body,usage,lat=await call_model(model['provider'],model['model'],sys,user,req.temperature,req.max_output_tokens); return {'agent':a['id'],'text':body,'usage':usage,'latency':lat,'provider':model['provider'],'model':model['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
+   except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':model['provider'],'model':model['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
   advocates=await asyncio.gather(*(advocate(a) for a in AGENTS[:4])); outputs.extend([{'run':run+1,'pair_id':pair_id,**x} for x in advocates])
-  if any(x['error'] for x in advocates): continue
+  if job_id:JOBS[job_id].update({'completed':JOBS[job_id]['completed']+4,'phase':'Judicial deliberation' if not any(x['error'] for x in advocates) else 'Advocate failures; judicial calls skipped'})
+  if any(x['error'] for x in advocates):
+   if job_id:JOBS[job_id]['completed']+=3
+   continue
   context='\n\n'.join(a['name']+'\n'+o['text'] for a,o in zip(AGENTS[:4],advocates))
   async def judge(a):
-   m=models[a['id']]; sys='You are an independent judge. You see the four advocate submissions but never another judge output. Use only the authoritative case record and series through S8E6. Distinguish fact from labeled prediction. No modern criminal law. Your first verdict line must be exactly JUSTIFIED or NOT JUSTIFIED and nothing else.'
-   user=f"PROFILE\n{a['profile']}\n\nCASE\n{FACTS}\n\nADVOCATE SUBMISSIONS\n{context}\n\nReturn: Verdict (one allowed word only on its line); Main principle; Reasons (at least two fact-based); Strongest objection and response; Doubt."
+   m=models[a['id']]; sys='You are an independent judge. You see the four advocate submissions but never another judge output. Use only the authoritative case record and series through S8E6. Cite factual claims with the supplied [F01]–[F09] evidence IDs. Distinguish fact from clearly labeled prediction. No modern criminal law. Your first verdict line must be exactly JUSTIFIED or NOT JUSTIFIED and nothing else.'
+   user=f"PROFILE\n{a['profile']}\n\nCASE\n{FACTS}\n\nEVIDENCE INDEX\n{EVIDENCE_TEXT}\n\nADVOCATE SUBMISSIONS\n{context}\n\nReturn: Verdict (one allowed word only on its line); Main principle; Reasons (at least two fact-based, cite evidence IDs); Strongest objection and response; Doubt."
    begin=datetime.now(timezone.utc).isoformat(); tick=time.perf_counter()
    try:
-    b,u,l=await call_model(m['provider'],m['model'],sys,user,req.temperature); return {'agent':a['id'],'text':b,'usage':u,'latency':l,'provider':m['provider'],'model':m['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
-   except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':m['provider'],'model':m['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
+    b,u,l=await call_model(m['provider'],m['model'],sys,user,req.temperature,req.max_output_tokens); return {'agent':a['id'],'text':b,'usage':u,'latency':l,'provider':m['provider'],'model':m['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
+   except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':m['provider'],'model':m['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
   judges=await asyncio.gather(*(judge(a) for a in AGENTS[4:])); outputs.extend([{'run':run+1,'pair_id':pair_id,**x} for x in judges])
- result={'id':eid,'pair_id':pair_id,'order':order,'created':created,'strategy':req.strategy,'repetitions':req.repetitions,'temperature':req.temperature,'duration':round(time.perf_counter()-started,3),'outputs':outputs,'models':models}
+  if job_id:JOBS[job_id].update({'completed':JOBS[job_id]['completed']+3,'phase':'Persisting experiment'})
+ result={'id':eid,'pair_id':pair_id,'group_id':group_id,'order':order,'created':created,'strategy':req.strategy,'repetitions':req.repetitions,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'prompt_version':PROMPT_VERSION,'duration':round(time.perf_counter()-started,3),'outputs':outputs,'models':models}
  c=sqlite3.connect(DB);c.execute('INSERT INTO experiments VALUES(?,?,?,?,?,?)',(eid,created,req.strategy,'complete' if not any(x['error'] for x in outputs) else 'partial',json.dumps(models),json.dumps(result)));c.commit();c.close();return result
 @app.get('/api/agents')
 def agents(): return AGENTS
@@ -101,24 +145,70 @@ def agents(): return AGENTS
 def status():
  c=sqlite3.connect(DB); n=c.execute('select count(*) from experiments').fetchone()[0]; latest=c.execute('select id,created,strategy,status from experiments order by created desc limit 6').fetchall(); c.close()
  return {'agents':7,'strategies':2,'experiments':n,'recent':[dict(zip(['id','created','strategy','status'],r)) for r in latest],'providers':{k:bool(os.getenv(v[0])) for k,v in PROVIDERS.items()}}
+@app.get('/api/providers/{provider}/models')
+async def provider_models(provider:str):
+ if provider not in PROVIDERS:raise HTTPException(404,'Unknown provider')
+ key=os.getenv(PROVIDERS[provider][0],'')
+ if not key:raise HTTPException(400,f'{PROVIDERS[provider][0]} is not configured.')
+ try:
+  async with httpx.AsyncClient(timeout=20) as h:
+   if provider=='openai':r=await h.get('https://api.openai.com/v1/models',headers={'Authorization':f'Bearer {key}'})
+   elif provider=='anthropic':r=await h.get('https://api.anthropic.com/v1/models',headers={'x-api-key':key,'anthropic-version':'2023-06-01'})
+   elif provider=='gemini':r=await h.get('https://generativelanguage.googleapis.com/v1beta/models',params={'key':key})
+   else:
+    base=os.getenv('COMPATIBLE_BASE_URL','').rstrip('/')
+    if not base:raise HTTPException(400,'COMPATIBLE_BASE_URL is not configured.')
+    r=await h.get(base+'/models',headers={'Authorization':f'Bearer {key}'})
+   r.raise_for_status();data=r.json();items=data.get('data',data.get('models',[]));names=[]
+   for item in items:
+    name=item.get('id') or item.get('name')
+    if name:
+     if provider=='gemini' and name.startswith('models/'):name=name[7:]
+     names.append(name)
+   return {'provider':provider,'connected':True,'models':sorted(set(names))}
+ except HTTPException:raise
+ except Exception as e:raise HTTPException(502,f'Provider connection failed: {type(e).__name__}. Check key, provider access, and network.')
+@app.get('/api/providers/{provider}/validate/{model}')
+async def validate_provider_model(provider:str,model:str):
+ result=await provider_models(provider)
+ return {'provider':provider,'model':model,'available':model in result['models'],'connection_valid':True}
 @app.post('/api/run')
 async def run(req:RunReq):
  if req.strategy not in ('homogeneous','heterogeneous','both'): raise HTTPException(400,'Unknown strategy')
  if req.strategy=='both': raise HTTPException(422,'Use /api/run-paired and provide a complete seven-model heterogeneous allocation.')
  return await execute(req)
 @app.post('/api/run-paired')
-async def run_paired(req:RunReq):
+async def run_paired(req:RunReq,job_id=None):
  if not req.models: raise HTTPException(422,'Paired experiments require seven unique heterogeneous model assignments.')
  # Validate both conditions before making any billable provider calls.
  validated_models(req.model_copy(update={'strategy':'heterogeneous'})); validated_models(req.model_copy(update={'strategy':'homogeneous'}))
- pairs=[]
+ pairs=[];group_id=str(uuid.uuid4())
  for rep in range(req.repetitions):
   pair_id=str(uuid.uuid4()); order=['homogeneous','heterogeneous']; random.shuffle(order); result={}
   for strategy in order:
    sub=req.model_copy(update={'strategy':strategy,'repetitions':1})
-   result[strategy]=await execute(sub,pair_id=pair_id,order=order)
+   result[strategy]=await execute(sub,pair_id=pair_id,order=order,group_id=group_id,job_id=job_id)
   pairs.append({'pair_id':pair_id,'order':order,'homogeneous':result['homogeneous'],'heterogeneous':result['heterogeneous']})
- return {'repetitions':req.repetitions,'temperature':req.temperature,'pairs':pairs}
+ return {'group_id':group_id,'repetitions':req.repetitions,'temperature':req.temperature,'pairs':pairs}
+@app.post('/api/jobs')
+async def create_job(req:RunReq):
+ if req.strategy not in ('homogeneous','heterogeneous','paired'):raise HTTPException(422,'Choose homogeneous, heterogeneous, or paired.')
+ if req.strategy=='paired':
+  validated_models(req.model_copy(update={'strategy':'heterogeneous'}));validated_models(req.model_copy(update={'strategy':'homogeneous'}))
+ else:validated_models(req)
+ jid=str(uuid.uuid4());total=req.repetitions*(14 if req.strategy=='paired' else 7)
+ JOBS[jid]={'id':jid,'status':'running','phase':'Starting hearing','completed':0,'total':total,'result':None,'error':None}
+ async def worker():
+  try:
+   if req.strategy=='paired':JOBS[jid]['result']=await run_paired(req,jid)
+   else:JOBS[jid]['result']=await execute(req,job_id=jid)
+   JOBS[jid].update({'status':'complete','phase':'Hearing complete','completed':total})
+  except Exception as e:JOBS[jid].update({'status':'failed','phase':'Stopped','error':type(e).__name__})
+ asyncio.create_task(worker());return {'job_id':jid,'total':total}
+@app.get('/api/jobs/{jid}')
+def job_status(jid:str):
+ if jid not in JOBS:raise HTTPException(404,'Job not found or server restarted.')
+ return JOBS[jid]
 @app.get('/api/experiments')
 def experiments():
  c=sqlite3.connect(DB); rows=c.execute('select result from experiments order by created desc').fetchall();c.close();return [json.loads(x[0]) for x in rows]
@@ -130,6 +220,12 @@ def export(eid:str,fmt:str):
  if fmt=='json':return data
  if fmt!='csv':raise HTTPException(400,'Use json or csv')
  out=io.StringIO();w=csv.DictWriter(out,fieldnames=['run','agent','provider','model','latency','error','text']);w.writeheader();w.writerows({k:o.get(k) for k in w.fieldnames} for o in data['outputs']);return StreamingResponse(iter([out.getvalue()]),media_type='text/csv',headers={'Content-Disposition':f'attachment; filename={eid}.csv'})
+@app.get('/api/dossier/{eid}/{agent_id}.json')
+def agent_dossier(eid:str,agent_id:str):
+ if agent_id not in {a['id'] for a in AGENTS}:raise HTTPException(404,'Unknown agent')
+ c=sqlite3.connect(DB);r=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
+ if not r:raise HTTPException(404,'Experiment not found')
+ data=json.loads(r[0]);agent=next(a for a in AGENTS if a['id']==agent_id);return {'experiment_id':eid,'strategy':data['strategy'],'prompt_version':data.get('prompt_version'),'agent':agent,'model_allocation':data['models'].get(agent_id),'outputs':[o for o in data['outputs'] if o['agent']==agent_id]}
 @app.get('/api/report/{eid}')
 def report(eid:str):
  c=sqlite3.connect(DB);r=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
@@ -139,6 +235,42 @@ def report(eid:str):
   if o['agent'] in ('kant','mill','arendt'):
    first=o['text'].strip().splitlines()[0].upper(); verdicts.append(first if first in ('JUSTIFIED','NOT JUSTIFIED') else 'UNPARSED')
  return {'status':'results available' if good else 'no results','experiment':d,'verdicts':verdicts,'limitations':'Quality dimensions require human rubric scoring; token and cost values are shown only when provider usage/pricing is available. One run cannot establish general model superiority.'}
+@app.get('/api/analysis/{eid}')
+def analysis(eid:str):
+ c=sqlite3.connect(DB);row=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
+ if not row:raise HTTPException(404,'Experiment not found')
+ target=json.loads(row[0]);group=target.get('group_id')
+ if not group:raise HTTPException(422,'Statistical comparison requires an experiment from a paired run.')
+ con=sqlite3.connect(DB);items=con.execute('select b.private_map,s.scores from blind_items b join blind_scores s using(eval_id) where s.complete=1').fetchall();con.close()
+ observations={}
+ for private_raw,score_raw in items:
+  p=json.loads(private_raw);scores=json.loads(score_raw)
+  if p.get('group_id')!=group:continue
+  key=(p.get('strategy'),p.get('pair_id'),p.get('agent_id'));observations.setdefault(key,[]).append(scores)
+ # First average reviewers for each response, then average agents within each paired repetition.
+ per_agent={}
+ for (strategy,pair_id,agent),reviewer_scores in observations.items():
+  for dim in SCORE_DIMENSIONS:
+   vals=[s[dim] for s in reviewer_scores if dim in s]
+   if vals:per_agent.setdefault((strategy,pair_id,dim),[]).append(statistics.mean(vals))
+ agg={key:statistics.mean(vals) for key,vals in per_agent.items() if vals}
+ results={}
+ for dim in sorted(SCORE_DIMENSIONS):
+  a=[];b=[];pair_ids={p.get('pair_id') for p in [json.loads(x[0]) for x in items] if p.get('group_id')==group}
+  for pid in pair_ids:
+   av=agg.get(('homogeneous',pid,dim));bv=agg.get(('heterogeneous',pid,dim))
+   if av is not None and bv is not None:a.append(av);b.append(bv)
+  results[dim]=paired_statistics(a,b)
+ return {'group_id':group,'dimensions':results,'reviewer_handling':'Scores from completed reviewers are averaged within each response. Agent scores are then averaged within each paired repetition. The repetition pairs, not reviewer scores or agents, are the analysis units.','limitations':'The paired sample is the number of repetitions, and five pairs are small. t-test assumptions may be weak. Provider/model lineup differences remain confounded with heterogeneity.'}
+@app.get('/api/evidence/{eid}')
+def evidence_ledger(eid:str):
+ c=sqlite3.connect(DB);row=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
+ if not row:raise HTTPException(404,'Experiment not found')
+ d=json.loads(row[0]);known={x[0]:x[1] for x in EVIDENCE};items=[]
+ for out in d['outputs']:
+  if out.get('error'):continue
+  cited=sorted(set(re.findall(r'\[(F\d{2})\]',out.get('text',''))));items.append({'run':out.get('run'),'agent':out.get('agent'),'citations':[{'id':cid,'fact':known[cid]} for cid in cited if cid in known],'unknown_ids':[cid for cid in cited if cid not in known],'notice':'Citation markers are model claims; this ledger does not verify that the cited fact supports the surrounding claim.'})
+ return {'evidence':EVIDENCE,'outputs':items}
 @app.post('/api/evaluations/{eid}/blind')
 def create_blind(eid:str):
  c=sqlite3.connect(DB);row=c.execute('select result from experiments where id=?',(eid,)).fetchone()
@@ -150,7 +282,7 @@ def create_blind(eid:str):
  for out in data['outputs']:
   if out.get('error') or not out.get('text'):continue
   anon=str(uuid.uuid4());role=next(a['kind'] for a in AGENTS if a['id']==out['agent'])
-  private={'agent_id':out['agent'],'provider':out.get('provider'),'model':out.get('model'),'strategy':data.get('strategy'),'run':out.get('run'),'pair_id':out.get('pair_id')}
+  private={'agent_id':out['agent'],'provider':out.get('provider'),'model':out.get('model'),'strategy':data.get('strategy'),'run':out.get('run'),'pair_id':out.get('pair_id'),'group_id':data.get('group_id')}
   c.execute('insert into blind_items(eval_id,experiment_id,role,response,private_map) values(?,?,?,?,?)',(anon,eid,role,out['text'],json.dumps(private)));created.append({'evaluation_id':anon,'role':role,'response':out['text']})
  c.commit();c.close();random.shuffle(created);return {'experiment_id':eid,'items':created}
 @app.get('/api/evaluations/{eid}/blind')
@@ -177,5 +309,25 @@ def reveal_mapping(eid:str):
   meta=c.execute('select b.eval_id,b.experiment_id,b.role,b.private_map,s.reviewer,s.scores,s.comments from blind_items b join blind_scores s using(eval_id) where b.eval_id=? and s.complete=1',(item,)).fetchall()
   mapping.extend([{'evaluation_id':r[0],'experiment_id':r[1],'role':r[2],'mapping':json.loads(r[3]),'reviewer':r[4],'scores':json.loads(r[5]),'comments':r[6]} for r in meta])
  c.close();return mapping
+@app.get('/api/evaluations/{eid}/export.csv')
+def evaluation_export(eid:str):
+ c=sqlite3.connect(DB);items=c.execute('select eval_id from blind_items where experiment_id=?',(eid,)).fetchall()
+ if not items:c.close();raise HTTPException(404,'No blind reviews for this experiment')
+ for (item,) in items:
+  if not c.execute('select 1 from blind_scores where eval_id=? and complete=1',(item,)).fetchone():c.close();raise HTTPException(409,'Finalize every review before exporting the unblinded evaluation CSV.')
+ rows=c.execute('select b.eval_id,b.role,b.private_map,s.reviewer,s.scores,s.comments from blind_items b join blind_scores s using(eval_id) where b.experiment_id=? and s.complete=1',(eid,)).fetchall();c.close()
+ dims=sorted(SCORE_DIMENSIONS);out=io.StringIO();fields=['evaluation_id','role','reviewer','strategy','agent_id','provider','model']+dims+['comments'];w=csv.DictWriter(out,fieldnames=fields);w.writeheader()
+ for r in rows:
+  pm=json.loads(r[2]);scores=json.loads(r[4]);w.writerow({'evaluation_id':r[0],'role':r[1],'reviewer':r[3],'strategy':pm.get('strategy'),'agent_id':pm.get('agent_id'),'provider':pm.get('provider'),'model':pm.get('model'),**scores,'comments':r[5]})
+ return StreamingResponse(iter([out.getvalue()]),media_type='text/csv',headers={'Content-Disposition':f'attachment; filename={eid}-evaluations.csv'})
+@app.get('/api/report/{eid}.html',response_class=HTMLResponse)
+def printable_report(eid:str):
+ c=sqlite3.connect(DB);row=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
+ if not row:raise HTTPException(404,'Experiment not found')
+ d=json.loads(row[0]);successful=[o for o in d['outputs'] if not o.get('error')]
+ cards=''.join(f'<article><h2>{html_escape(next(a["name"] for a in AGENTS if a["id"]==o["agent"]))} · run {o.get("run")}</h2><p>{html_escape(o.get("provider",""))} / {html_escape(o.get("model",""))} · {o.get("duration_seconds","Unavailable")} sec</p><pre>{html_escape(o.get("text",""))}</pre></article>' for o in d['outputs'])
+ title=f'Tribunal Research Report — {d["strategy"]}'
+ body=f'<h1>{html_escape(title)}</h1><p>Case TRB-JS-001 · {html_escape(d["created"])} · strategy {html_escape(d["strategy"])} · repetitions {d["repetitions"]}</p><h2>Method</h2><p>Four advocates execute independently, followed by three independently executed judges. Judges receive the four advocate arguments and not one another’s outputs. This report records a selected model lineup and does not establish general superiority from one configuration.</p><h2>Observed execution</h2><p>Successful calls: {len(successful)} of {len(d["outputs"])} · Wall time {d["duration"]} seconds. Usage and costs are included only when actually returned by a provider.</p><h2>Limitations</h2><p>Heterogeneous results are confounded with the selected providers and model capabilities. Human rubric scoring and adequate paired repetitions are required for comparative conclusions.</p><h2>Agent records</h2>{cards}<script>window.onload=()=>setTimeout(()=>window.print(),300)</script>'
+ return HTMLResponse(f'<!doctype html><html><head><meta charset="utf-8"><title>{html_escape(title)}</title><style>body{{font:14px/1.5 Georgia,serif;margin:40px;color:#171717}}article{{page-break-inside:avoid;border-top:1px solid #999;padding:12px 0}}pre{{white-space:pre-wrap;font:12px/1.5 Arial}}@media print{{button{{display:none}}}}</style></head><body>{body}</body></html>')
 @app.get('/',response_class=HTMLResponse)
 def home():return HTMLResponse((ROOT/'index.html').read_text(encoding='utf-8'))

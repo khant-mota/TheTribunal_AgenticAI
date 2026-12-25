@@ -1,6 +1,6 @@
 # THE TRIBUNAL
 
-An academic, locally runnable seven-agent experiment on the moral and political justification for Jon Snow's killing of Daenerys. This is not a criminal law exercise. The supplied DOCX is the authoritative case source; `case_asset.txt` is the prompt source extracted from it. The three judge profiles apply philosophical ideas and do not claim to speak for Kant, Mill, or Arendt.
+An academic, locally runnable seven-agent experiment on the moral and political justification for Jon Snow's killing of Daenerys. This is not a criminal law exercise. The supplied DOCX is authoritative; `case_asset.txt` is the extracted source used by prompts. The judge profiles apply philosophical ideas and do not claim to speak for Kant, Mill, or Arendt.
 
 ## Run locally
 
@@ -11,48 +11,55 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
-# Set provider API keys in .env; .env is ignored by Git.
+# Set provider API keys in .env. It is ignored by Git.
 uvicorn main:app --reload
 ```
 
-Open http://127.0.0.1:8000. The app loads `.env` server-side. SQLite records persist in `tribunal.sqlite3`, which is excluded from Git.
+Open http://127.0.0.1:8000. SQLite persists in ignored `tribunal.sqlite3`. `.env` is loaded server-side.
 
-## Agents and information flow
+## Agent isolation and evidence
 
-The four advocates receive the same case record and only their own profile, and run independently. After advocate submissions complete, the judges each receive the charge sheet and all four advocate arguments. No judge output is passed into another judge's context. Partial advocate outcomes are retained if a call fails.
+Four advocates receive the same case record and their own profile in independent calls. After they finish, each of the three judges receives the charge sheet and all four advocate arguments. Judge outputs never enter another judge's context. Partial output is retained after provider errors.
 
-Only agreed facts and HBO series events through Season 8, Episode 6 are admissible. Label predictions and alternatives as such, ground them in what Jon could know then, and do not use novel-only information, interviews, fan theories, later events, or modern criminal law. Preserve the moral/political question.
+Use only agreed facts and HBO series events through Season 8, Episode 6. Predictions and alternatives must be labeled and grounded in facts Jon could know at the time. Novels, interviews, fan theories, later events, and modern criminal law are excluded. The moral/political question stays distinct from real-world criminal liability.
 
-## Architectures and providers
+Prompts now include fact IDs F01–F09. `/api/evidence/{id}` lists the markers used by each response. It does not prove that an agent's surrounding claim is supported by the cited fact; human review is still required.
 
-- Strategy A uses exactly one provider and model ID for all seven agents. Default: OpenAI `gpt-4o-mini`.
-- Strategy B requires all seven agent assignments and rejects duplicate model IDs, even across providers.
-- Paired runs default to five repetitions, randomize A/B execution order per pair, and save a shared pair ID.
-- Provider adapters support OpenAI, Anthropic, Gemini, and OpenAI-compatible chat completions.
+## Experiment design
 
-Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COMPATIBLE_API_KEY`, and, for compatible APIs, `COMPATIBLE_BASE_URL`. Configure actual model IDs supported by your account. Model discovery is not currently automatic; the UI accepts explicit model IDs.
+- Strategy A uses one provider and exact model ID for every agent.
+- Strategy B requires seven agent allocations and rejects any repeated model ID, even across providers.
+- Paired experiments default to five repetitions and randomize strategy order in each pair. Both model conditions are validated before billable calls.
+- Each call stores exact prompts, generation temperature, timestamps, duration, model assignment, usage when provided, response, status, and error.
+- Provider APIs support OpenAI, Anthropic, Gemini, and OpenAI-compatible chat completions. Provider model catalogs can be queried from Agent Configuration; catalog visibility depends on account permissions.
 
-Example allocation shape (replace with seven distinct model IDs):
+Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COMPATIBLE_API_KEY`, and for compatible APIs `COMPATIBLE_BASE_URL`. Use model IDs supported by your accounts. Never put keys into source or commit `.env`.
+
+Example heterogeneous allocation shape (replace with seven actual distinct model IDs):
 
 ```json
 {"jon":{"provider":"openai","model":"model-a"},"tyrion":{"provider":"anthropic","model":"model-b"},"dany":{"provider":"gemini","model":"model-c"},"greyworm":{"provider":"openai","model":"model-d"},"kant":{"provider":"anthropic","model":"model-e"},"mill":{"provider":"gemini","model":"model-f"},"arendt":{"provider":"openai","model":"model-g"}}
 ```
 
-## Reproducibility and evaluation
+## Human evaluation and analysis
 
-Each individual call persists exact system/user prompts, temperature, start/end timestamps, duration, allocation, provider usage if returned, response, and error details. Blind review creates shuffled anonymous cards; the payload omits model, provider, strategy, and experiment ID. Reviewers can save drafts; finalization requires all six scores and locks that reviewer's record. Mapping is unavailable until every output has at least one finalized evaluation.
+Blind review uses six fixed 1–10 dimensions: evidence grounding, reasoning quality, philosophical alignment, counterargument handling, fairness, and internal consistency. Cards have randomized anonymous IDs; scoring payloads hide strategy/model/provider. Drafts persist and can be resumed by reviewer ID. Finalization requires all six scores and locks the reviewer's score; mapping and score export wait until every output has at least one finalized score.
 
-The six fixed 1–10 dimensions are evidence grounding, reasoning quality, philosophical alignment, counterargument handling, fairness, and internal consistency. The UI supports blind scoring, but statistical summaries and paired significance tests are not yet implemented. Tokens/costs are shown only when actual data is available; no unavailable metrics are invented. The heterogeneous condition measures the selected lineup as a whole and cannot isolate model diversity from provider and model capability differences. Five pairs are a small sample and repeated calls are not independent human samples.
+The analysis endpoint aggregates multiple reviewers within each output, then agent scores within each repetition; repeated pairs are the inferential units. It reports mean, median, standard deviation, min/max, paired differences, t-based 95% confidence intervals, paired t-test p-values, and Cohen's dz. Five repetitions are a small sample, assumptions may be weak, and statistical significance cannot establish general superiority. Results compare the selected lineup as a whole and cannot isolate heterogeneity from model/provider capability. Token counts and costs are never invented.
 
 ## API routes
 
 - `GET /api/agents`, `/api/status`, `/api/experiments`
-- `POST /api/run` for a single strategy
-- `POST /api/run-paired` for paired A/B experiments
-- `GET /api/export/{id}.json` and `.csv`
-- `GET /api/report/{id}`
+- `POST /api/run` (single strategy); `POST /api/run-paired` (paired A/B)
+- `GET /api/providers/{provider}/models`; `GET /api/providers/{provider}/validate/{model}`
+- `GET /api/evidence/{experiment_id}`
+- `GET /api/analysis/{experiment_id}` (requires paired, finalized blind evaluations)
+- `GET /api/export/{experiment_id}.json` and `.csv`
+- `GET /api/dossier/{experiment_id}/{agent_id}.json` for a complete agent dossier
+- `GET /api/report/{experiment_id}` and `.html` (printable browser PDF)
 - `POST /api/evaluations/{experiment_id}/blind`
+- `GET /api/evaluations/{experiment_id}/blind?reviewer=...`
 - `POST /api/evaluations/{evaluation_id}/score`
-- `GET /api/evaluations/{experiment_id}/mapping` after blind scoring is finalized
+- `GET /api/evaluations/{experiment_id}/mapping` and `/export.csv` after finalization
 
-Run structural tests with `python -m pytest -q`. Never commit `.env`, runtime databases, model output secrets, or credentials.
+Run tests with `python -m pytest -q`. Live experiments need configured provider credentials.

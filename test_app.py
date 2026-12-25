@@ -44,3 +44,14 @@ def test_paired_run_requires_unique_models_before_execution():
     client=TestClient(main.app)
     response=client.post('/api/run-paired',json={'repetitions':1,'models':{}})
     assert response.status_code==422
+
+def test_paired_statistics_keeps_repetitions_as_analysis_units():
+    result=main.paired_statistics([4,5,6],[5,6,7])
+    assert result['n_pairs']==3
+    assert result['mean_difference_b_minus_a']==1
+    assert result['ci95_difference']==[1.0,1.0]
+    assert result['paired_t_p_value']==0.0
+
+def test_evidence_index_has_nine_unique_ids():
+    ids=[item[0] for item in main.EVIDENCE]
+    assert ids==[f'F{i:02d}' for i in range(1,10)]
