@@ -37,7 +37,7 @@ AGENTS=[
  {'id':'arendt','name':'Judge C · Power and Responsibility','kind':'Judge','profile':'Profile based on Arendt, not a claim to know Arendt’s verdict. Examine political power versus violence, collective participation, freedom and each person’s responsibility. Judge method and goal together. Do not use the phrase “banality of evil”.'}]
 PROVIDERS={'openai':('OPENAI_API_KEY','https://api.openai.com/v1/chat/completions'),'anthropic':('ANTHROPIC_API_KEY','https://api.anthropic.com/v1/messages'),'gemini':('GEMINI_API_KEY','https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'),'compatible':('COMPATIBLE_API_KEY','')}
 def init():
- c=sqlite3.connect(DB); c.execute('''CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY, created TEXT, strategy TEXT, status TEXT, config TEXT, result TEXT)'''); c.execute('''CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,status TEXT,phase TEXT,completed INTEGER,total INTEGER,result TEXT,error TEXT,updated TEXT)''');c.execute("update jobs set status='interrupted',phase='Server restarted' where status='running'"); c.execute('''CREATE TABLE IF NOT EXISTS blind_items(eval_id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, role TEXT NOT NULL, response TEXT NOT NULL, private_map TEXT NOT NULL DEFAULT '{}')''');
+ c=sqlite3.connect(DB); c.execute('''CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY, created TEXT, strategy TEXT, status TEXT, config TEXT, result TEXT)'''); c.execute('''CREATE TABLE IF NOT EXISTS agent_executions(experiment_id TEXT NOT NULL,run INTEGER NOT NULL,agent_id TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(experiment_id,run,agent_id))''');c.execute('''CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,status TEXT,phase TEXT,completed INTEGER,total INTEGER,result TEXT,error TEXT,updated TEXT)''');c.execute("update jobs set status='interrupted',phase='Server restarted' where status='running'"); c.execute('''CREATE TABLE IF NOT EXISTS blind_items(eval_id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, role TEXT NOT NULL, response TEXT NOT NULL, private_map TEXT NOT NULL DEFAULT '{}')''');
  c.execute('''CREATE TABLE IF NOT EXISTS blind_decks(deck_id TEXT PRIMARY KEY,experiment_id TEXT NOT NULL,created TEXT NOT NULL)''')
  cols={r[1] for r in c.execute('pragma table_info(blind_items)').fetchall()}
  if 'private_map' not in cols:c.execute("alter table blind_items add column private_map TEXT NOT NULL DEFAULT '{}'")
@@ -49,7 +49,7 @@ JOBS={}
 def access_mode():return {'secure_review':bool(os.getenv('TRIBUNAL_ADMIN_TOKEN') and os.getenv('TRIBUNAL_REVIEW_TOKEN')),'admin_auth':bool(os.getenv('TRIBUNAL_ADMIN_TOKEN')),'review_auth':bool(os.getenv('TRIBUNAL_REVIEW_TOKEN'))}
 @app.middleware('http')
 async def protect_api(request,call_next):
- if request.url.path.startswith('/api/') and request.url.path!='/api/auth/mode':
+ if (request.url.path.startswith('/api/') and request.url.path!='/api/auth/mode') or request.url.path.startswith('/replay/'):
   mode=access_mode();admin=os.getenv('TRIBUNAL_ADMIN_TOKEN','');review=os.getenv('TRIBUNAL_REVIEW_TOKEN','');token=request.headers.get('x-tribunal-admin-token','');rtoken=request.headers.get('x-tribunal-review-token','')
   path=request.url.path
   review_route=path.startswith('/api/review-decks/')
@@ -76,6 +76,8 @@ def validate_scores(scores,complete):
 def update_job(jid,**changes):
  if jid not in JOBS:return
  JOBS[jid].update(changes);j=JOBS[jid];c=sqlite3.connect(DB);c.execute('insert or replace into jobs values(?,?,?,?,?,?,?,?)',(jid,j.get('status'),j.get('phase'),j.get('completed',0),j.get('total',0),json.dumps(j.get('result')) if j.get('result') is not None else None,j.get('error'),datetime.now(timezone.utc).isoformat()));c.commit();c.close()
+def persist_agent_execution(eid,run,record):
+ c=sqlite3.connect(DB);c.execute('insert or replace into agent_executions values(?,?,?,?)',(eid,run,record['agent'],json.dumps(record)));c.commit();c.close()
 def paired_statistics(values_a,values_b):
  if len(values_a)!=len(values_b):raise ValueError('Paired sample lengths must match')
  n=len(values_a)
@@ -133,6 +135,7 @@ def validated_models(req):
 async def execute(req,pair_id=None,order=None,group_id=None,job_id=None):
  models=validated_models(req) if req.strategy in ('homogeneous','heterogeneous') else default_models('homogeneous')
  eid=str(uuid.uuid4()); created=datetime.now(timezone.utc).isoformat(); outputs=[]; started=time.perf_counter()
+ if job_id:update_job(job_id,phase='Advocate deliberation',result={'current_experiment_id':eid,'strategy':req.strategy,'pair_id':pair_id})
  for run in range(req.repetitions):
   advocates=[]
   async def advocate(a):
@@ -142,10 +145,13 @@ async def execute(req,pair_id=None,order=None,group_id=None,job_id=None):
    try:
     body,usage,lat=await call_model(model['provider'],model['model'],sys,user,req.temperature,req.max_output_tokens); return {'agent':a['id'],'text':body,'usage':usage,'latency':lat,'provider':model['provider'],'model':model['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
    except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':model['provider'],'model':model['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
-  advocates=await asyncio.gather(*(advocate(a) for a in AGENTS[:4])); outputs.extend([{'run':run+1,'pair_id':pair_id,**x} for x in advocates])
-  if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+4,phase='Judicial deliberation' if not any(x['error'] for x in advocates) else 'Advocate failures; judicial calls skipped')
+  tasks=[asyncio.create_task(advocate(a)) for a in AGENTS[:4]];advocates=[]
+  for task in asyncio.as_completed(tasks):
+   x=await task;advocates.append(x);record={'run':run+1,'pair_id':pair_id,**x};outputs.append(record);persist_agent_execution(eid,run+1,record)
+   if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+1,phase='Advocate deliberation')
+  advocates.sort(key=lambda x:next(i for i,a in enumerate(AGENTS[:4]) if a['id']==x['agent']))
   if any(x['error'] for x in advocates):
-   if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+3)
+   if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+3,phase='Judicial calls skipped after advocate failure')
    continue
   context='\n\n'.join(a['name']+'\n'+o['text'] for a,o in zip(AGENTS[:4],advocates))
   async def judge(a):
@@ -155,8 +161,11 @@ async def execute(req,pair_id=None,order=None,group_id=None,job_id=None):
    try:
     b,u,l=await call_model(m['provider'],m['model'],sys,user,req.temperature,req.max_output_tokens); return {'agent':a['id'],'text':b,'usage':u,'latency':l,'provider':m['provider'],'model':m['model'],'error':None,'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'success'}
    except Exception as e:return {'agent':a['id'],'text':'','usage':{},'latency':None,'provider':m['provider'],'model':m['model'],'error':str(e),'system_prompt':sys,'user_prompt':user,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'started_at':begin,'ended_at':datetime.now(timezone.utc).isoformat(),'duration_seconds':round(time.perf_counter()-tick,3),'status':'failed'}
-  judges=await asyncio.gather(*(judge(a) for a in AGENTS[4:])); outputs.extend([{'run':run+1,'pair_id':pair_id,**x} for x in judges])
-  if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+3,phase='Persisting experiment')
+  tasks=[asyncio.create_task(judge(a)) for a in AGENTS[4:]]
+  for task in asyncio.as_completed(tasks):
+   x=await task;record={'run':run+1,'pair_id':pair_id,**x};outputs.append(record);persist_agent_execution(eid,run+1,record)
+   if job_id:update_job(job_id,completed=JOBS[job_id]['completed']+1,phase='Judicial deliberation')
+  if job_id:update_job(job_id,phase='Persisting experiment')
  result={'id':eid,'pair_id':pair_id,'group_id':group_id,'order':order,'created':created,'strategy':req.strategy,'repetitions':req.repetitions,'temperature':req.temperature,'max_output_tokens':req.max_output_tokens,'prompt_version':PROMPT_VERSION,'duration':round(time.perf_counter()-started,3),'outputs':outputs,'models':models}
  c=sqlite3.connect(DB);c.execute('INSERT INTO experiments VALUES(?,?,?,?,?,?)',(eid,created,req.strategy,'complete' if not any(x['error'] for x in outputs) else 'partial',json.dumps(models),json.dumps(result)));c.commit();c.close();return result
 @app.get('/api/agents')
@@ -236,6 +245,11 @@ def job_status(jid:str):
 @app.get('/api/experiments')
 def experiments():
  c=sqlite3.connect(DB); rows=c.execute('select result from experiments order by created desc').fetchall();c.close();return [json.loads(x[0]) for x in rows]
+@app.get('/api/experiments/{eid}/executions')
+def experiment_executions(eid:str):
+ c=sqlite3.connect(DB);rows=c.execute('select record from agent_executions where experiment_id=? order by run,agent_id',(eid,)).fetchall();c.close()
+ if not rows:raise HTTPException(404,'No persisted agent calls for this experiment yet.')
+ return {'experiment_id':eid,'outputs':[json.loads(r[0]) for r in rows],'count':len(rows),'source':'Persisted incrementally as each agent call finishes.'}
 @app.get('/api/export/{eid}.{fmt}')
 def export(eid:str,fmt:str):
  c=sqlite3.connect(DB);r=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
@@ -265,6 +279,7 @@ def replay_page(eid:str):
  return HTMLResponse(f'<!doctype html><html><meta charset="utf-8"><title>Hearing Replay</title><style>body{{background:#101316;color:#e9e5d9;font:15px/1.5 Arial;margin:35px}}article{{border-left:2px solid #c3a46a;padding:12px 20px;margin:15px 0;background:#191e22}}small{{color:#c3a46a}}pre{{white-space:pre-wrap}}</style><h1>THE TRIBUNAL · Hearing Replay</h1><p>Stored replay for {html_escape(data["strategy"])} · {html_escape(data["source"])}</p>{cards}</html>')
 @app.get('/api/report/{eid}')
 def report(eid:str):
+ if eid.endswith('.html'):return printable_report(eid[:-5])
  c=sqlite3.connect(DB);r=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
  if not r:raise HTTPException(404,'Experiment not found')
  d=json.loads(r[0]); good=[o for o in d['outputs'] if not o['error']]; verdicts=[]
@@ -378,8 +393,17 @@ def printable_report(eid:str):
  if not row:raise HTTPException(404,'Experiment not found')
  d=json.loads(row[0]);successful=[o for o in d['outputs'] if not o.get('error')]
  cards=''.join(f'<article><h2>{html_escape(next(a["name"] for a in AGENTS if a["id"]==o["agent"]))} · run {o.get("run")}</h2><p>{html_escape(o.get("provider",""))} / {html_escape(o.get("model",""))} · {o.get("duration_seconds","Unavailable")} sec</p><pre>{html_escape(o.get("text",""))}</pre></article>' for o in d['outputs'])
+ models=''.join(f'<tr><td>{html_escape(next(a["name"] for a in AGENTS if a["id"]==aid))}</td><td>{html_escape(m["provider"])}</td><td>{html_escape(m["model"])}</td></tr>' for aid,m in d['models'].items())
+ input_tokens=[o.get('usage',{}).get('input_tokens') for o in successful];output_tokens=[o.get('usage',{}).get('output_tokens') for o in successful]
+ token_summary=f'{sum(input_tokens)} input / {sum(output_tokens)} output' if input_tokens and all(isinstance(x,int) for x in input_tokens+output_tokens) else 'Not fully reported by providers'
+ judge_cards=''.join(f'<li><b>{html_escape(next(a["name"] for a in AGENTS if a["id"]==o["agent"]))}:</b> {html_escape((o.get("text","").strip().splitlines() or ["Verdict unavailable"])[0])}</li>' for o in successful if o.get('agent') in ('kant','mill','arendt'))
+ analysis_html='<p>No paired human-score analysis is attached to this record.</p>'
+ if d.get('group_id'):
+  try:
+   a=analysis(eid);analysis_html='<table><tr><th>Dimension</th><th>n pairs</th><th>Mean A</th><th>Mean B</th><th>B−A</th><th>95% CI</th><th>p</th><th>dz</th></tr>'+''.join(f'<tr><td>{html_escape(k)}</td><td>{v["n_pairs"]}</td><td>{v["mean_a"]}</td><td>{v["mean_b"]}</td><td>{v["mean_difference_b_minus_a"]}</td><td>{html_escape(str(v["ci95_difference"]))}</td><td>{v["paired_t_p_value"]}</td><td>{v["cohens_dz"]}</td></tr>' for k,v in a['dimensions'].items())+'</table>'
+  except Exception:pass
  title=f'Tribunal Research Report — {d["strategy"]}'
- body=f'<h1>{html_escape(title)}</h1><p>Case TRB-JS-001 · {html_escape(d["created"])} · strategy {html_escape(d["strategy"])} · repetitions {d["repetitions"]}</p><h2>Method</h2><p>Four advocates execute independently, followed by three independently executed judges. Judges receive the four advocate arguments and not one another’s outputs. This report records a selected model lineup and does not establish general superiority from one configuration.</p><h2>Observed execution</h2><p>Successful calls: {len(successful)} of {len(d["outputs"])} · Wall time {d["duration"]} seconds. Usage and costs are included only when actually returned by a provider.</p><h2>Limitations</h2><p>Heterogeneous results are confounded with the selected providers and model capabilities. Human rubric scoring and adequate paired repetitions are required for comparative conclusions.</p><h2>Agent records</h2>{cards}<script>window.onload=()=>setTimeout(()=>window.print(),300)</script>'
+ body=f'<h1>{html_escape(title)}</h1><p>Case TRB-JS-001 · {html_escape(d["created"])} · prompt version {html_escape(d.get("prompt_version","unknown"))}</p><h2>Abstract</h2><p>This report summarizes one stored {html_escape(d["strategy"])} experiment. It describes recorded outputs and metrics and does not claim architecture superiority without sufficient paired runs and human evaluation.</p><h2>Introduction and research question</h2><p>Does assigning different LLMs to the seven tribunal agents improve reasoning quality, evidence grounding, philosophical alignment, fairness, consistency, or reliability relative to one shared LLM?</p><h2>Hypothesis</h2><p>Research hypothesis: the heterogeneous lineup may improve some rubric dimensions. This hypothesis is not treated as a finding; results below must determine interpretation.</p><h2>System architecture and agents</h2><p>Four advocates run independently. Each judge then receives the case and all four advocate arguments in an isolated context. Judges do not receive one another’s outputs. The seven roles are Jon Snow, Tyrion Lannister, Daenerys Targaryen, Grey Worm, Kant-profile Judge A, Mill-profile Judge B, and Arendt-profile Judge C.</p><h2>Experimental methodology</h2><p>Strategy: {html_escape(d["strategy"])}. Repetitions: {d["repetitions"]}. Temperature: {d.get("temperature")}. Output token cap: {d.get("max_output_tokens")}. Pair ID: {html_escape(str(d.get("pair_id") or "not paired"))}. Strategy order: {html_escape(str(d.get("order") or "not recorded"))}. Prompt version: {html_escape(d.get("prompt_version","unknown"))}.</p><h2>Model lineup</h2><table><tr><th>Agent</th><th>Provider</th><th>Exact model ID</th></tr>{models}</table><h2>Evaluation criteria</h2><p>Human rubric dimensions are evidence grounding, reasoning quality, philosophical alignment, counterargument handling, fairness, and internal consistency, each scored 1–10. Reviewer records are kept individually and aggregated within outputs for analysis.</p><h2>Observed results</h2><p>Successful calls: {len(successful)} of {len(d["outputs"])}. Wall time: {d["duration"]} seconds. Token usage: {html_escape(token_summary)}. Cost: unavailable unless a trusted measured provider cost is supplied.</p><h2>Individual judicial decisions</h2><ul>{judge_cards or "<li>No successful judge outputs recorded.</li>"}</ul><p>These judgments remain separate; any majority observation does not replace them.</p><h2>Paired statistical analysis</h2>{analysis_html}<p>Paired t-test p-values and confidence intervals are exploratory and depend on assumptions; a small run count limits inference.</p><h2>Discussion</h2><p>Interpret observed differences in the context of the exact lineup, agent roles, execution failures, and reviewer scores. A heterogeneous lineup comparison confounds model diversity with provider and model capability differences.</p><h2>Limitations</h2><p>This is a fictional single case. Human scoring can vary. Provider usage/pricing may be unavailable. Repeated model calls are a small sample and model outputs are stochastic. No prediction about events after Jon’s decision is evidence.</p><h2>Conclusion</h2><p>This experiment alone does not establish general superiority. Any conclusion must be based on comparable paired repetitions and transparent human rubric results.</p><h2>Agent records</h2>{cards}<script>window.onload=()=>setTimeout(()=>window.print(),300)</script>'
  return HTMLResponse(f'<!doctype html><html><head><meta charset="utf-8"><title>{html_escape(title)}</title><style>body{{font:14px/1.5 Georgia,serif;margin:40px;color:#171717}}article{{page-break-inside:avoid;border-top:1px solid #999;padding:12px 0}}pre{{white-space:pre-wrap;font:12px/1.5 Arial}}@media print{{button{{display:none}}}}</style></head><body>{body}</body></html>')
 @app.get('/',response_class=HTMLResponse)
 def home():return HTMLResponse((ROOT/'index.html').read_text(encoding='utf-8'))

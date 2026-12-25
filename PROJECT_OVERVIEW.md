@@ -19,9 +19,9 @@ Blind evaluation stores individual reviewer ratings for six rubric dimensions. A
 ## Remaining limitations
 
 - Blind review supports separate `TRIBUNAL_ADMIN_TOKEN` and `TRIBUNAL_REVIEW_TOKEN` scopes and a reviewer-only deck route. Both tokens must be configured with distinct values for scoped review. If tokens are unset, local development is intentionally unauthenticated and blind review is not secure against a technically curious user.
-- Progress is polled while jobs run and the job record is stored in SQLite. After a server restart, an unfinished job is marked interrupted; outputs persist when each strategy execution finishes rather than incrementally after each agent.
+- Progress is polled while jobs run and records are stored in SQLite. Agent outputs are written immediately as each call finishes; after a server restart, unfinished jobs are marked interrupted and completed agent records remain available.
 - The evidence ledger lists citation IDs but cannot automatically verify that a citation supports the surrounding claim.
 - Statistical inference relies on a small number of repeated model calls and t-test assumptions. It is exploratory only.
-- Printable report HTML can be saved as PDF through the browser print dialog; server-generated PDF output is not implemented. A radar comparison chart is present, but the full chart suite and detailed distribution plots are not.
-- The complete multi-stage report structure, detailed replay timeline, cost pricing tables, automatic evidence-grounding scores, and broad provider failure-injection tests remain incomplete.
+- Printable HTML reports open the browser print dialog and can be saved as PDF; direct server-generated PDF output is not implemented. A radar score chart and paired statistics are present, but the full latency/token/cost chart suite and model performance leaderboard are not.
+- Detailed replay is available from stored calls. Automatic evidence-grounding scores, reliable cost pricing, and broad provider failure-injection tests remain incomplete.
 - Actual model/provider calls require configured credentials; no live results are included in the repository.

@@ -31,6 +31,7 @@ Prompts now include fact IDs F01–F09. `/api/evidence/{id}` lists the markers u
 - Strategy B requires seven agent allocations and rejects any repeated model ID, even across providers.
 - Paired experiments default to five repetitions and randomize strategy order in each pair. Both model conditions are validated before billable calls.
 - Each call stores exact prompts, generation temperature, timestamps, duration, model assignment, usage when provided, response, status, and error.
+- Calls are saved incrementally. `GET /api/experiments/{experiment_id}/executions` exposes already completed agent records while the experiment runs.
 - Provider APIs support OpenAI, Anthropic, Gemini, and OpenAI-compatible chat completions. Provider model catalogs can be queried from Agent Configuration; catalog visibility depends on account permissions.
 
 Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COMPATIBLE_API_KEY`, and for compatible APIs `COMPATIBLE_BASE_URL`. Use model IDs supported by your accounts. Never put keys into source or commit `.env`.
@@ -54,6 +55,7 @@ The analysis endpoint aggregates multiple reviewers within each output, then age
 ## API routes
 
 - `GET /api/agents`, `/api/status`, `/api/experiments`
+- `GET /api/experiments/{experiment_id}/executions` for incrementally persisted calls
 - `POST /api/run` (single strategy); `POST /api/run-paired` (paired A/B)
 - `POST /api/jobs` and `GET /api/jobs/{job_id}` for polled live progress; interrupted jobs remain recorded after restart
 - `GET /api/providers/{provider}/models`; `GET /api/providers/{provider}/validate/{model}`

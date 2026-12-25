@@ -77,6 +77,28 @@ def test_replay_uses_stored_output_without_provider_call():
     finally:
         c=sqlite3.connect(main.DB);c.execute('delete from experiments where id=?',(eid,));c.commit();c.close()
 
+def test_agent_execution_persists_incrementally():
+    eid='test-incremental-agent'
+    record={'agent':'jon','status':'success','text':'stored incrementally'}
+    main.persist_agent_execution(eid,1,record)
+    try:
+        response=TestClient(main.app).get(f'/api/experiments/{eid}/executions')
+        assert response.status_code==200
+        assert response.json()['outputs'][0]['text']=='stored incrementally'
+    finally:
+        c=sqlite3.connect(main.DB);c.execute('delete from agent_executions where experiment_id=?',(eid,));c.commit();c.close()
+
+def test_report_contains_method_results_and_limitations():
+    eid='test-report-sections'
+    result={'id':eid,'strategy':'homogeneous','created':'2026-01-01T00:00:00Z','repetitions':1,'temperature':0.2,'max_output_tokens':1000,'prompt_version':'test','duration':2,'models':{a['id']:{'provider':'openai','model':'test-model'} for a in main.AGENTS},'outputs':[]}
+    c=sqlite3.connect(main.DB);c.execute('insert or replace into experiments values(?,?,?,?,?,?)',(eid,result['created'],'homogeneous','complete','{}',json.dumps(result)));c.commit();c.close()
+    try:
+        response=TestClient(main.app).get(f'/api/report/{eid}.html')
+        assert response.status_code==200
+        assert 'research question' in response.text.lower() and 'limitations' in response.text.lower() and 'conclusion' in response.text.lower()
+    finally:
+        c=sqlite3.connect(main.DB);c.execute('delete from experiments where id=?',(eid,));c.commit();c.close()
+
 def test_admin_and_reviewer_api_scopes(monkeypatch):
     monkeypatch.setenv('TRIBUNAL_ADMIN_TOKEN','admin-test-secret')
     monkeypatch.setenv('TRIBUNAL_REVIEW_TOKEN','review-test-secret')
