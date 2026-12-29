@@ -288,7 +288,7 @@ def report(eid:str):
  d=json.loads(r[0]); good=[o for o in d['outputs'] if not o['error']]; verdicts=[]
  for o in good:
   if o['agent'] in ('kant','mill','arendt'):
-   first=o['text'].strip().splitlines()[0].upper(); verdicts.append(first if first in ('JUSTIFIED','NOT JUSTIFIED') else 'UNPARSED')
+   lines=(o.get('text') or '').strip().splitlines();first=lines[0].upper() if lines else '';verdicts.append(first if first in ('JUSTIFIED','NOT JUSTIFIED') else 'UNPARSED')
  return {'status':'results available' if good else 'no results','experiment':d,'verdicts':verdicts,'limitations':'Quality dimensions require human rubric scoring; token and cost values are shown only when provider usage/pricing is available. One run cannot establish general model superiority.'}
 @app.get('/api/analysis/{eid}')
 def analysis(eid:str):
@@ -324,7 +324,7 @@ def evidence_ledger(eid:str):
  d=json.loads(row[0]);known={x[0]:x[1] for x in EVIDENCE};items=[]
  for out in d['outputs']:
   if out.get('error'):continue
-  cited=sorted(set(re.findall(r'\[(F\d{2})\]',out.get('text',''))));items.append({'run':out.get('run'),'agent':out.get('agent'),'citations':[{'id':cid,'fact':known[cid]} for cid in cited if cid in known],'unknown_ids':[cid for cid in cited if cid not in known],'notice':'Citation markers are model claims; this ledger does not verify that the cited fact supports the surrounding claim.'})
+  cited=sorted(set(re.findall(r'\[(F\d{2})\]',out.get('text') or '')));items.append({'run':out.get('run'),'agent':out.get('agent'),'citations':[{'id':cid,'fact':known[cid]} for cid in cited if cid in known],'unknown_ids':[cid for cid in cited if cid not in known],'notice':'Citation markers are model claims; this ledger does not verify that the cited fact supports the surrounding claim.'})
  return {'evidence':EVIDENCE,'outputs':items}
 @app.post('/api/evaluations/{eid}/blind')
 def create_blind(eid:str):
@@ -395,11 +395,13 @@ def printable_report(eid:str):
  c=sqlite3.connect(DB);row=c.execute('select result from experiments where id=?',(eid,)).fetchone();c.close()
  if not row:raise HTTPException(404,'Experiment not found')
  d=json.loads(row[0]);successful=[o for o in d['outputs'] if not o.get('error')]
- cards=''.join(f'<article><h2>{html_escape(next(a["name"] for a in AGENTS if a["id"]==o["agent"]))} · run {o.get("run")}</h2><p>{html_escape(o.get("provider",""))} / {html_escape(o.get("model",""))} · {o.get("duration_seconds","Unavailable")} sec</p><pre>{html_escape(o.get("text",""))}</pre></article>' for o in d['outputs'])
+ def safe(value):return html_escape('' if value is None else str(value))
+ def agent_name(agent_id):return next((a['name'] for a in AGENTS if a['id']==agent_id),str(agent_id or 'Unknown agent'))
+ cards=''.join(f'<article><h2>{safe(agent_name(o.get("agent")))} · run {safe(o.get("run"))}</h2><p>{safe(o.get("provider"))} / {safe(o.get("model"))} · {safe(o.get("duration_seconds") if o.get("duration_seconds") is not None else "Unavailable")} sec</p><pre>{safe(o.get("error") or o.get("text") or "No response recorded")}</pre></article>' for o in d.get('outputs',[]))
  models=''.join(f'<tr><td>{html_escape(next(a["name"] for a in AGENTS if a["id"]==aid))}</td><td>{html_escape(m["provider"])}</td><td>{html_escape(m["model"])}</td></tr>' for aid,m in d['models'].items())
  input_tokens=[o.get('usage',{}).get('input_tokens') for o in successful];output_tokens=[o.get('usage',{}).get('output_tokens') for o in successful]
  token_summary=f'{sum(input_tokens)} input / {sum(output_tokens)} output' if input_tokens and all(isinstance(x,int) for x in input_tokens+output_tokens) else 'Not fully reported by providers'
- judge_cards=''.join(f'<li><b>{html_escape(next(a["name"] for a in AGENTS if a["id"]==o["agent"]))}:</b> {html_escape((o.get("text","").strip().splitlines() or ["Verdict unavailable"])[0])}</li>' for o in successful if o.get('agent') in ('kant','mill','arendt'))
+ judge_cards=''.join(f'<li><b>{safe(agent_name(o.get("agent")))}:</b> {safe(((o.get("text") or "").strip().splitlines() or ["Verdict unavailable"])[0])}</li>' for o in successful if o.get('agent') in ('kant','mill','arendt'))
  analysis_html='<p>No paired human-score analysis is attached to this record.</p>'
  if d.get('group_id'):
   try:
