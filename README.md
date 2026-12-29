@@ -29,12 +29,13 @@ Prompts now include fact IDs F01–F09. `/api/evidence/{id}` lists the markers u
 
 - Strategy A uses one provider and exact model ID for every agent.
 - Strategy B requires seven agent allocations and rejects any repeated model ID, even across providers.
+- In Agent Configuration, Approach A has one provider/model picker; Approach B has a provider/model picker on each of the seven agent rows. Load the provider catalogs first to get searchable model suggestions. The Simulation page shows the current assignments and runs a strategy or paired comparison.
 - Paired experiments default to five repetitions and randomize strategy order in each pair. Both model conditions are validated before billable calls.
 - Each call stores exact prompts, generation temperature, timestamps, duration, model assignment, usage when provided, response, status, and error.
 - Calls are saved incrementally. `GET /api/experiments/{experiment_id}/executions` exposes already completed agent records while the experiment runs.
-- Provider APIs support OpenAI, Anthropic, Gemini, and OpenAI-compatible chat completions. Provider model catalogs can be queried from Agent Configuration; catalog visibility depends on account permissions.
+- Provider APIs support OpenRouter, OpenAI, Anthropic, Gemini, and OpenAI-compatible chat completions. Provider model catalogs can be queried from Agent Configuration; catalog visibility depends on account permissions.
 
-Set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COMPATIBLE_API_KEY`, and for compatible APIs `COMPATIBLE_BASE_URL`. Use model IDs supported by your accounts. Never put keys into source or commit `.env`.
+Set `OPENROUTER_API_KEY` to use OpenRouter, or set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COMPATIBLE_API_KEY`, and for compatible APIs `COMPATIBLE_BASE_URL`. OpenRouter model IDs are loaded from its authenticated model catalog and sent to its OpenAI-compatible chat completions endpoint. Use IDs visible to your account. Never put keys into source or commit `.env`.
 
 For reviewer isolation, configure distinct non-empty `TRIBUNAL_ADMIN_TOKEN` and `TRIBUNAL_REVIEW_TOKEN` values in the server `.env`. The main app prompts for the admin token; reviewers receive only a `/review/{deck_id}` URL and enter the reviewer token. Reviewer-scoped routes expose anonymous cards and scores, while experiment/model/export/mapping APIs require the admin token. If tokens are unset, the local app is unauthenticated for development and must not be presented as securely blinded to untrusted reviewers.
 

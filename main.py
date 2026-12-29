@@ -35,7 +35,7 @@ AGENTS=[
  {'id':'kant','name':'Judge A · Duty and Right','kind':'Judge','profile':'Profile based on Kant, not a claim to know Kant’s verdict. Apply universalizability, equal respect, public authority and lawful order. Ask whether private unilateral execution can be a general rule, whether the danger was immediate, whether institutions’ collapse changes the duty, and whether Grey Worm could apply the same rule. Good results alone do not make a forbidden rule right.'},
  {'id':'mill','name':'Judge B · Harm and Liberty','kind':'Judge','profile':'Profile based on Mill, not a claim to know Mill’s verdict. Compare likely consequences as known then, prevention of harm, liberty, institutions and concentration of power. Do not use guessed numbers; state likelihoods in words and uncertainty openly. Include harms caused by killing and by inaction.'},
  {'id':'arendt','name':'Judge C · Power and Responsibility','kind':'Judge','profile':'Profile based on Arendt, not a claim to know Arendt’s verdict. Examine political power versus violence, collective participation, freedom and each person’s responsibility. Judge method and goal together. Do not use the phrase “banality of evil”.'}]
-PROVIDERS={'openai':('OPENAI_API_KEY','https://api.openai.com/v1/chat/completions'),'anthropic':('ANTHROPIC_API_KEY','https://api.anthropic.com/v1/messages'),'gemini':('GEMINI_API_KEY','https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'),'compatible':('COMPATIBLE_API_KEY','')}
+PROVIDERS={'openrouter':('OPENROUTER_API_KEY','https://openrouter.ai/api/v1/chat/completions'),'openai':('OPENAI_API_KEY','https://api.openai.com/v1/chat/completions'),'anthropic':('ANTHROPIC_API_KEY','https://api.anthropic.com/v1/messages'),'gemini':('GEMINI_API_KEY','https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'),'compatible':('COMPATIBLE_API_KEY','')}
 def init():
  c=sqlite3.connect(DB); c.execute('''CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY, created TEXT, strategy TEXT, status TEXT, config TEXT, result TEXT)'''); c.execute('''CREATE TABLE IF NOT EXISTS agent_executions(experiment_id TEXT NOT NULL,run INTEGER NOT NULL,agent_id TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(experiment_id,run,agent_id))''');c.execute('''CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,status TEXT,phase TEXT,completed INTEGER,total INTEGER,result TEXT,error TEXT,updated TEXT)''');c.execute("update jobs set status='interrupted',phase='Server restarted' where status='running'"); c.execute('''CREATE TABLE IF NOT EXISTS blind_items(eval_id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, role TEXT NOT NULL, response TEXT NOT NULL, private_map TEXT NOT NULL DEFAULT '{}')''');
  c.execute('''CREATE TABLE IF NOT EXISTS blind_decks(deck_id TEXT PRIMARY KEY,experiment_id TEXT NOT NULL,created TEXT NOT NULL)''')
@@ -105,9 +105,11 @@ async def call_model(provider,model,system,user,temp,max_output_tokens=1600):
     except httpx.TransportError:
      if attempt==2:raise
      await asyncio.sleep(min(2**attempt,4))
-  if provider in ('openai','compatible'):
+  if provider in ('openai','compatible','openrouter'):
    url=url or os.getenv('COMPATIBLE_BASE_URL','')+'/chat/completions'
-   r=await send('post',url,headers={'Authorization':f'Bearer {key}'},json={'model':model,'temperature':temp,'max_tokens':max_output_tokens,'messages':[{'role':'system','content':system},{'role':'user','content':user}]})
+   headers={'Authorization':f'Bearer {key}'}
+   if provider=='openrouter':headers.update({'HTTP-Referer':os.getenv('OPENROUTER_SITE_URL','http://localhost:8000'),'X-Title':'THE TRIBUNAL'})
+   r=await send('post',url,headers=headers,json={'model':model,'temperature':temp,'max_tokens':max_output_tokens,'messages':[{'role':'system','content':system},{'role':'user','content':user}]})
    d=r.json();u=d.get('usage',{});usage={'input_tokens':u.get('prompt_tokens'),'output_tokens':u.get('completion_tokens'),'total_tokens':u.get('total_tokens')};return d['choices'][0]['message']['content'],{k:v for k,v in usage.items() if v is not None},r.elapsed.total_seconds()
   if provider=='anthropic':
    r=await send('post',url,headers={'x-api-key':key,'anthropic-version':'2023-06-01'},json={'model':model,'max_tokens':max_output_tokens,'temperature':temp,'system':system,'messages':[{'role':'user','content':user}]});d=r.json();u=d.get('usage',{});usage={'input_tokens':u.get('input_tokens'),'output_tokens':u.get('output_tokens')};
@@ -183,7 +185,8 @@ async def provider_models(provider:str):
  if not key:raise HTTPException(400,f'{PROVIDERS[provider][0]} is not configured.')
  try:
   async with httpx.AsyncClient(timeout=20) as h:
-   if provider=='openai':r=await h.get('https://api.openai.com/v1/models',headers={'Authorization':f'Bearer {key}'})
+   if provider=='openrouter':r=await h.get('https://openrouter.ai/api/v1/models',headers={'Authorization':f'Bearer {key}','HTTP-Referer':os.getenv('OPENROUTER_SITE_URL','http://localhost:8000'),'X-Title':'THE TRIBUNAL'})
+   elif provider=='openai':r=await h.get('https://api.openai.com/v1/models',headers={'Authorization':f'Bearer {key}'})
    elif provider=='anthropic':r=await h.get('https://api.anthropic.com/v1/models',headers={'x-api-key':key,'anthropic-version':'2023-06-01'})
    elif provider=='gemini':r=await h.get('https://generativelanguage.googleapis.com/v1beta/models',params={'key':key})
    else:

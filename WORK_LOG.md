@@ -50,4 +50,10 @@ This log records work evidenced in the project and conversation. It does not imp
 - Verification recorded: 13 tests passed, both browser scripts passed Node syntax parsing, and homepage/reviewer page returned HTTP 200 with seven agent definitions.
 - Continued: each advocate/judge execution now persists immediately to `agent_executions`, with an admin-only endpoint for in-progress records and job UI polling for saved output count. Expanded printable reports to include abstract, hypothesis, architecture, methodology, model lineup, rubric, observed results, paired analysis where available, limitations, conclusion, and individual records.
 - Verification after incremental persistence/report changes: 15 tests passed, both frontend scripts parsed, and API smoke checks passed. Provider-backed calls remain untested.
+
+## 2026-12-29 — OpenRouter and model assignment UX
+
+- Added OpenRouter as a first-class provider using `OPENROUTER_API_KEY`, OpenRouter's catalog, and its chat completions API; added optional `OPENROUTER_SITE_URL` attribution.
+- Reworked Agent Configuration: Approach A has one shared provider/model choice; Approach B has a separate provider/model searchable field for each agent. Catalogs are provider-specific and the simulation consumes those saved assignments without JSON editing.
+- Added an OpenRouter adapter test; all 16 tests passed. Both frontend scripts passed syntax parsing and the app still serves seven agents. No live OpenRouter key was used in tests.
 - Fixed the printable report route collision with the generic report endpoint and added coverage that asserts the report includes research question, limitations, and conclusion sections.

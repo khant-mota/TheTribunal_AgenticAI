@@ -2,6 +2,8 @@ import pytest
 import main
 from fastapi.testclient import TestClient
 import json, sqlite3
+import asyncio
+from types import SimpleNamespace
 
 def test_exactly_seven_agents():
     assert len(main.AGENTS) == 7
@@ -108,3 +110,22 @@ def test_admin_and_reviewer_api_scopes(monkeypatch):
     assert client.get('/api/review-decks/unknown').status_code==401
     reviewer=client.get('/api/review-decks/unknown',headers={'x-tribunal-review-token':'review-test-secret'})
     assert reviewer.status_code==404
+
+def test_openrouter_adapter_uses_openrouter_endpoint_and_key(monkeypatch):
+    monkeypatch.setenv('OPENROUTER_API_KEY','test-key-only')
+    seen={}
+    class Response:
+        status_code=200
+        elapsed=SimpleNamespace(total_seconds=lambda:0.01)
+        def raise_for_status(self):pass
+        def json(self):return {'choices':[{'message':{'content':'response'}}],'usage':{'prompt_tokens':7,'completion_tokens':5,'total_tokens':12}}
+    class Client:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*args):pass
+        async def request(self,method,url,**kwargs):seen.update(method=method,url=url,**kwargs);return Response()
+    monkeypatch.setattr(main.httpx,'AsyncClient',lambda **kwargs:Client())
+    result=asyncio.run(main.call_model('openrouter','provider/model','system','user',0.2,100))
+    assert seen['url']=='https://openrouter.ai/api/v1/chat/completions'
+    assert seen['headers']['Authorization']=='Bearer test-key-only'
+    assert seen['headers']['X-Title']=='THE TRIBUNAL'
+    assert result[0]=='response' and result[1]['total_tokens']==12
