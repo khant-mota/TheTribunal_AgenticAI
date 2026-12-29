@@ -12,7 +12,8 @@ from dotenv import load_dotenv
 
 ROOT=Path(__file__).parent
 load_dotenv(ROOT/'.env')
-DB=ROOT/'tribunal.sqlite3'
+DB=Path(os.getenv('TRIBUNAL_DB_PATH',str(ROOT/'tribunal.sqlite3'))).expanduser()
+DB.parent.mkdir(parents=True,exist_ok=True)
 CASE=(ROOT/'case_asset.txt').read_text(encoding='utf-8')
 FACTS=CASE[CASE.index('ASSET 01'):CASE.index('ASSET 02')]
 EVIDENCE=[
@@ -46,6 +47,13 @@ init()
 app=FastAPI(title='THE TRIBUNAL',version='1.0')
 PROMPT_VERSION='2.0.0'
 JOBS={}
+@app.get('/healthz',include_in_schema=False)
+def healthz():
+ try:
+  with sqlite3.connect(DB,timeout=2) as c:c.execute('select 1').fetchone()
+ except sqlite3.Error as exc:
+  raise HTTPException(status_code=503,detail='Database unavailable.') from exc
+ return {'status':'ok'}
 def access_mode():return {'secure_review':bool(os.getenv('TRIBUNAL_ADMIN_TOKEN') and os.getenv('TRIBUNAL_REVIEW_TOKEN')),'admin_auth':bool(os.getenv('TRIBUNAL_ADMIN_TOKEN')),'review_auth':bool(os.getenv('TRIBUNAL_REVIEW_TOKEN'))}
 @app.middleware('http')
 async def protect_api(request,call_next):

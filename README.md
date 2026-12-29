@@ -73,3 +73,34 @@ The analysis endpoint aggregates multiple reviewers within each output, then age
 - `GET /api/evaluations/{experiment_id}/mapping` and `/export.csv` after finalization
 
 Run tests with `python -m pytest -q`. Live experiments need configured provider credentials.
+
+## Publish a live app
+
+The repository can be deployed as a Docker web service. The app listens on `0.0.0.0` and uses the host's `PORT` value. Its health check is `GET /healthz`.
+
+### Render deployment
+
+1. Push this repository to GitHub and sign in to Render.
+2. Create **New + → Web Service**, connect `khant-mota/TheTribunal_AgenticAI`, and choose **Docker**.
+3. Set the health check path to `/healthz`.
+4. Add a persistent disk mounted at `/var/data`. Set `TRIBUNAL_DB_PATH` to `/var/data/tribunal.sqlite3` if you change the image default. SQLite experiment history is lost on restart/redeploy without persistent storage. Render documents persistent disks for paid services; check the current plan and price before creating one.
+5. Add these environment variables in Render's service settings: `OPENROUTER_API_KEY`, `TRIBUNAL_ADMIN_TOKEN`, and `TRIBUNAL_REVIEW_TOKEN`. Use separate long random values for the two tokens. Add any other provider keys only if those providers will be used. Keep all values in the host's secret settings; never put them in GitHub or the browser.
+6. Deploy. Render will show the public `onrender.com` URL after the service is live. Open that URL and enter the admin token when prompted. Share the reviewer token separately from any reviewer deck link.
+
+The GitHub repository URL and the deployed app URL are different links. Use the repository URL for source code and the `onrender.com` URL for the running application. A public app is reachable from the internet, so configure both access tokens before sharing it. Provider calls can incur charges according to your model provider's pricing.
+
+### Run the container elsewhere
+
+Build and run with a persistent host directory mounted at `/var/data`:
+
+```sh
+docker build -t the-tribunal .
+docker run --rm -p 8000:8000 \
+  -v tribunal-data:/var/data \
+  -e OPENROUTER_API_KEY \
+  -e TRIBUNAL_ADMIN_TOKEN \
+  -e TRIBUNAL_REVIEW_TOKEN \
+  the-tribunal
+```
+
+Set the secret values in the hosting platform's environment settings before starting the container. The named Docker volume keeps SQLite data between container replacements.

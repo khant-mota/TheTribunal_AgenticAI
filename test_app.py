@@ -9,6 +9,11 @@ def test_exactly_seven_agents():
     assert len(main.AGENTS) == 7
     assert [a['id'] for a in main.AGENTS] == ['jon','tyrion','dany','greyworm','kant','mill','arendt']
 
+def test_health_check_reports_database_ready():
+    response=TestClient(main.app).get('/healthz')
+    assert response.status_code==200
+    assert response.json()=={'status':'ok'}
+
 def test_case_contains_authoritative_limits():
     assert 'Real-world criminal law plays no part here.' in main.FACTS
     assert 'Do not use information Jon did not have' not in main.FACTS  # role-specific, appended per agent

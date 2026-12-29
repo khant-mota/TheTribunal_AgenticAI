@@ -61,3 +61,10 @@ This log records work evidenced in the project and conversation. It does not imp
 - Fixed report rendering for failed/empty agent responses with `text: null`; the report now falls back to the recorded error or a safe placeholder. Also hardened verdict and evidence parsing against null text.
 - Added a regression test using a null agent response. All 17 tests pass after the fix.
 - Fixed the printable report route collision with the generic report endpoint and added coverage that asserts the report includes research question, limitations, and conclusion sections.
+# 2026-12-29 — Prepare live deployment
+
+- Made the SQLite location configurable with `TRIBUNAL_DB_PATH` and ensured its parent directory exists at startup.
+- Added `/healthz` for hosting platform health checks and a regression test.
+- Added a Docker image definition and `.dockerignore`; excluded local secrets, databases, and generated PDF exports from the image context.
+- Documented Render and generic Docker deployment, persistent storage, required server secrets, and the distinction between repository and live application URLs.
+- Validation: `python -m pytest -q` — 18 passed; `git diff --check` clean.
