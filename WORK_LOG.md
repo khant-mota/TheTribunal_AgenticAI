@@ -56,4 +56,6 @@ This log records work evidenced in the project and conversation. It does not imp
 - Added OpenRouter as a first-class provider using `OPENROUTER_API_KEY`, OpenRouter's catalog, and its chat completions API; added optional `OPENROUTER_SITE_URL` attribution.
 - Reworked Agent Configuration: Approach A has one shared provider/model choice; Approach B has a separate provider/model searchable field for each agent. Catalogs are provider-specific and the simulation consumes those saved assignments without JSON editing.
 - Added an OpenRouter adapter test; all 16 tests passed. Both frontend scripts passed syntax parsing and the app still serves seven agents. No live OpenRouter key was used in tests.
+- Follow-up correction: replaced the autocomplete text inputs with actual provider-specific `<select>` controls for the shared Approach A model and each Approach B agent. Added a UI regression test to prevent the free-text model entry from returning.
+- Verification after the dropdown correction: all 17 tests passed, frontend scripts parsed, and the local app returned HTTP 200 with seven agents. No live model catalog request was made.
 - Fixed the printable report route collision with the generic report endpoint and added coverage that asserts the report includes research question, limitations, and conclusion sections.

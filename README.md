@@ -29,7 +29,7 @@ Prompts now include fact IDs F01–F09. `/api/evidence/{id}` lists the markers u
 
 - Strategy A uses one provider and exact model ID for every agent.
 - Strategy B requires seven agent allocations and rejects any repeated model ID, even across providers.
-- In Agent Configuration, Approach A has one provider/model picker; Approach B has a provider/model picker on each of the seven agent rows. Load the provider catalogs first to get searchable model suggestions. The Simulation page shows the current assignments and runs a strategy or paired comparison.
+- In Agent Configuration, Approach A has one provider/model dropdown pair; Approach B has a provider/model dropdown pair on each of the seven agent rows. Load provider catalogs first to populate the model dropdowns. The Simulation page shows current assignments and runs a strategy or paired comparison.
 - Paired experiments default to five repetitions and randomize strategy order in each pair. Both model conditions are validated before billable calls.
 - Each call stores exact prompts, generation temperature, timestamps, duration, model assignment, usage when provided, response, status, and error.
 - Calls are saved incrementally. `GET /api/experiments/{experiment_id}/executions` exposes already completed agent records while the experiment runs.

@@ -129,3 +129,10 @@ def test_openrouter_adapter_uses_openrouter_endpoint_and_key(monkeypatch):
     assert seen['headers']['Authorization']=='Bearer test-key-only'
     assert seen['headers']['X-Title']=='THE TRIBUNAL'
     assert result[0]=='response' and result[1]['total_tokens']==12
+
+def test_model_assignment_ui_uses_real_selects():
+    html=(main.ROOT/'index.html').read_text(encoding='utf-8')
+    assert 'select id="homModel"' in html
+    assert 'select id="model-${a.id}"' in html
+    assert 'input id="homModel"' not in html
+    assert 'Choose or type model ID' not in html
